@@ -20,7 +20,7 @@ pub const GITHUB_LATEST_API_URL: &str = "https://api.github.com/repos/semantic-c
 /// Strict URL prefix enforced on parsed GitHub release and asset download URLs.
 pub const ALLOWED_GITHUB_URL_PREFIX: &str = "https://github.com/semantic-craft/szu-securelink-lite/";
 /// Monotonic bundle build number displayed alongside [`APP_VERSION`].
-pub const APP_BUILD_NUMBER: &str = "4";
+pub const APP_BUILD_NUMBER: &str = "5";
 /// Supported target architecture label shown on the Version & Updates page.
 pub const APP_ARCH_LABEL: &str = "macOS arm64 (Apple Silicon)";
 /// Short Apple Developer ID signing team label shown on the Version & Updates page.
@@ -194,6 +194,10 @@ pub fn format_update_status_line(sparkle_state: &SparkleUpdateState, vp: &Versio
 
 fn builtin_changelog(en: bool) -> Vec<Value> {
     let entries = [
+        ("0.2.4", "v0.2.4", "2026-11-30",
+         if en { "10.6/15 Auto-Renewal, Campus Diagnose & Stdio MCP" } else { "10.6/15 自动续期、网络诊断与原生 MCP" },
+         if en { "Supported SZU 10.6.0.0/15 tunnel pool with seamless 560s renewal teardown wait, added `diagnose --json`, `szu-lwxt`, `open-sso --no-open`, global CLI installer, and zero-dependency stdio MCP." }
+         else { "支持深大 10.6.0.0/15 新隧道地址池与 560 秒拆路由等待自动续期，新增 `diagnose --json`、`szu-lwxt`、`open-sso --no-open`、全局 CLI 安装与零依赖原生 stdio MCP。" }),
         ("0.2.3", "v0.2.3", "2026-11-16",
          if en { "Settings Version Page & Live Update Check" } else { "偏好设置版本页与实时检查更新" },
          if en { "Added Version & Updates tab in Preferences with asynchronous GitHub Releases checks, decoupled headless worker startup I/O, and removed legacy dead code." }
