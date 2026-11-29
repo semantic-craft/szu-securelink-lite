@@ -263,4 +263,50 @@ final class OpenVPNDataSessionTests: XCTestCase {
         XCTAssertNil(OpenVPNDataSession.parseActiveLine("engine: active on en0"))
         XCTAssertNil(OpenVPNDataSession.parseActiveLine("other log line"))
     }
+
+    func testHeadlessRenewalCooldownAndSingleTransientRetry() throws {
+        let verified = try decoded(try receiptFixture())
+        XCTAssertEqual(
+            OpenVPNDataSession.nextHeadlessRenewalAction(
+                receipt: verified, hadVerifiedSession: false, transientRetriesUsed: 0, isStillConnected: true
+            ),
+            .renewAfterNanoseconds(1_500_000_000)
+        )
+        XCTAssertEqual(
+            OpenVPNDataSession.nextHeadlessRenewalAction(
+                receipt: verified, hadVerifiedSession: true, transientRetriesUsed: 0, isStillConnected: false
+            ),
+            .stop
+        )
+        let transientFailure = try decoded(try receiptFixture(reason: "transaction-failed", status: 2) { body in
+            body["phase"] = "rejected"
+            body["interface"] = ""
+            body["fdAccepted"] = false
+            body["tunnelStarted"] = false
+            body["connectedInDataMode"] = false
+            body["pingRan"] = false
+            body["pingExitStatus"] = -1
+            body["pingTransmitted"] = -1
+            body["pingReceived"] = -1
+            body["disconnectSent"] = false
+        }, status: 2)
+        XCTAssertEqual(
+            OpenVPNDataSession.nextHeadlessRenewalAction(
+                receipt: transientFailure, hadVerifiedSession: true, transientRetriesUsed: 0, isStillConnected: true
+            ),
+            .retryTransientFailureAfterNanoseconds(1_500_000_000)
+        )
+        XCTAssertEqual(
+            OpenVPNDataSession.nextHeadlessRenewalAction(
+                receipt: transientFailure, hadVerifiedSession: true, transientRetriesUsed: 1, isStillConnected: true
+            ),
+            .stop
+        )
+        XCTAssertEqual(
+            OpenVPNDataSession.nextHeadlessRenewalAction(
+                receipt: transientFailure, hadVerifiedSession: false, transientRetriesUsed: 0, isStillConnected: true
+            ),
+            .stop
+        )
+    }
 }

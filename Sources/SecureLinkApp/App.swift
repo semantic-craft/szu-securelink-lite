@@ -340,7 +340,9 @@ import SecureLinkTransport
                                 }
                             }
                             var lastReceipt: OpenVPNDataSession.Receipt?
-                            repeat {
+                            var hadVerifiedSession = false
+                            var transientRetriesUsed = 0
+                            while true {
                                 let input = try BackendHandshakePreparation.prepare(session: self.backendSession, configuration: configuration,
                                     identityDirectory: identityDirectory,
                                     nowMilliseconds: Int64(Date().timeIntervalSince1970 * 1000))
@@ -392,7 +394,26 @@ import SecureLinkTransport
                                     }
                                 )
                                 lastReceipt = currentReceipt
-                            } while self.headlessWorkerMode && !Task.isCancelled && self.status == .connected && (lastReceipt?.verified == true)
+                                guard self.headlessWorkerMode && !Task.isCancelled else { break }
+                                let nextAction = OpenVPNDataSession.nextHeadlessRenewalAction(
+                                    receipt: currentReceipt,
+                                    hadVerifiedSession: hadVerifiedSession,
+                                    transientRetriesUsed: transientRetriesUsed,
+                                    isStillConnected: self.status == .connected
+                                )
+                                switch nextAction {
+                                case .renewAfterNanoseconds(let delay):
+                                    hadVerifiedSession = true
+                                    transientRetriesUsed = 0
+                                    try await Task.sleep(nanoseconds: delay)
+                                case .retryTransientFailureAfterNanoseconds(let delay):
+                                    transientRetriesUsed += 1
+                                    try await Task.sleep(nanoseconds: delay)
+                                case .stop:
+                                    break
+                                }
+                                if nextAction == .stop { break }
+                            }
                             guard let receipt = lastReceipt else { throw OpenVPNEvaluationError.unavailable }
                             self.activeDataSessionStop = nil
                             try Task.checkCancellation()

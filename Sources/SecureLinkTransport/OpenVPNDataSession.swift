@@ -271,4 +271,26 @@ public enum OpenVPNDataSession {
         }
         return value
     }
+
+    public enum RenewalAction: Equatable, Sendable {
+        case stop
+        case renewAfterNanoseconds(UInt64)
+        case retryTransientFailureAfterNanoseconds(UInt64)
+    }
+
+    public static func nextHeadlessRenewalAction(
+        receipt: Receipt,
+        hadVerifiedSession: Bool,
+        transientRetriesUsed: Int,
+        isStillConnected: Bool
+    ) -> RenewalAction {
+        guard isStillConnected else { return .stop }
+        if receipt.verified {
+            return .renewAfterNanoseconds(1_500_000_000)
+        }
+        if hadVerifiedSession, receipt.reason == "transaction-failed", transientRetriesUsed < 1 {
+            return .retryTransientFailureAfterNanoseconds(1_500_000_000)
+        }
+        return .stop
+    }
 }
