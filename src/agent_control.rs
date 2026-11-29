@@ -3,7 +3,7 @@
 #[rustfmt::skip]
 mod inner {
 use crate::gpui_workbench::WorkbenchViewModel;
-use crate::shortcuts::{default_shortcuts, valid_url};
+use crate::shortcuts::{ShortcutCategory, default_shortcuts, valid_url};
 use crate::tunnel_actor::{probe_connecting_campus_utun, validate_securelink_callback_url, SessionCommand, SessionEvent, TunnelActor, TunnelConfig, TunnelHandle};
 use crate::async_util::{self, Receiver};
 use serde_json::{json, Value};
@@ -22,10 +22,24 @@ pub type ActorCommand = SessionCommand;
 pub type UrlOpener = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ControlCommand { Status, Ensure { timeout_secs: u64 }, OpenSso { shortcut_id: String, timeout_secs: u64 }, Repair { timeout_secs: u64 }, Disconnect, Shortcuts, Callback { raw_url: String } }
+pub enum ControlCommand {
+    Status,
+    Ensure { timeout_secs: u64 },
+    OpenSso { shortcut_id: String, timeout_secs: u64, open_browser: bool },
+    Repair { timeout_secs: u64 },
+    Disconnect,
+    Shortcuts,
+    Callback { raw_url: String },
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CliInvocation { Gui, Callback { raw_url: String }, Cli { command: ControlCommand, json: bool } }
+pub enum CliInvocation {
+    Gui,
+    Callback { raw_url: String },
+    Cli { command: ControlCommand, json: bool },
+    Diagnose { json: bool },
+    Mcp,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TunnelPhase { Disconnected, Connecting, Connected, AttentionRequired }
@@ -50,12 +64,28 @@ impl ControlResponse {
         Self { ok, action: action.to_string(), snapshot: snap, target_url: None, shortcut_id: None, error_code: err.map(str::to_string), message: msg }
     }
     #[must_use] pub fn to_json(&self) -> String {
-        json!({
+        let mut response = json!({
             "ok": self.ok, "action": self.action, "phase": self.snapshot.phase.as_str(), "connected": self.snapshot.connected,
             "status_line": self.snapshot.status_line, "detail": self.snapshot.detail, "interface": self.snapshot.interface,
             "route_ready": self.snapshot.route_ready, "active_since_epoch_secs": self.snapshot.active_since_epoch_secs,
             "target_url": self.target_url, "shortcut_id": self.shortcut_id, "error_code": self.error_code, "message": self.message,
-        }).to_string()
+        });
+        if self.action == "shortcuts" {
+            let shortcuts: Vec<_> = default_shortcuts().into_iter().map(|shortcut| {
+                let category = match shortcut.category {
+                    ShortcutCategory::CampusAffairs => "campus_affairs",
+                    ShortcutCategory::AcademicDatabases => "academic_databases",
+                    ShortcutCategory::Custom => "custom",
+                };
+                json!({
+                    "id": shortcut.id, "name": shortcut.name, "url": shortcut.url,
+                    "subtitle": shortcut.subtitle, "category": category,
+                    "is_favorite": shortcut.is_favorite, "is_built_in": shortcut.is_built_in,
+                })
+            }).collect();
+            response["shortcuts"] = json!(shortcuts);
+        }
+        response.to_string()
     }
     #[must_use] pub fn to_human(&self) -> String {
         format!("[{}] {} ({}) - {}", if self.ok { "OK" } else { "ERR" }, self.action, self.snapshot.phase.as_str(), self.message)
@@ -81,10 +111,13 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliInvocation, String> {
     };
     if slice.is_empty() || slice[0].starts_with("-psn_") { return Ok(CliInvocation::Gui); }
     if slice.len() == 1 && slice[0].starts_with("securelink://") { return Ok(CliInvocation::Callback { raw_url: slice[0].clone() }); }
+    if slice == ["mcp"] { return Ok(CliInvocation::Mcp); }
+    let mut open_browser = true;
     let (mut json, mut timeout_secs, mut pos, mut i) = (false, 20u64, Vec::new(), 0);
     while i < slice.len() {
         let arg = slice[i].as_str();
         if arg == "--json" { json = true; }
+        else if arg == "--no-open" { open_browser = false; }
         else if arg == "--timeout" {
             i += 1;
             let val = slice.get(i).ok_or_else(|| "missing value for --timeout".to_string())?;
@@ -95,10 +128,14 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliInvocation, String> {
         else { pos.push(slice[i].clone()); }
         i += 1;
     }
-    let command = match pos.first().map(String::as_str).ok_or("missing subcommand")? {
+    let name = pos.first().map(String::as_str).ok_or("missing subcommand")?;
+    if !open_browser && name != "open-sso" { return Err("--no-open requires open-sso".to_string()); }
+    let command = match name {
         "status" if pos.len() == 1 => ControlCommand::Status, "ensure" if pos.len() == 1 => ControlCommand::Ensure { timeout_secs },
         "repair" if pos.len() == 1 => ControlCommand::Repair { timeout_secs }, "disconnect" if pos.len() == 1 => ControlCommand::Disconnect,
-        "shortcuts" if pos.len() == 1 => ControlCommand::Shortcuts, "open-sso" if pos.len() == 2 => ControlCommand::OpenSso { shortcut_id: pos[1].clone(), timeout_secs },
+        "diagnose" if pos.len() == 1 => return Ok(CliInvocation::Diagnose { json }),
+        "shortcuts" if pos.len() == 1 => ControlCommand::Shortcuts,
+        "open-sso" if pos.len() == 2 => ControlCommand::OpenSso { shortcut_id: pos[1].clone(), timeout_secs, open_browser },
         "callback" if pos.len() == 2 && !json => return Ok(CliInvocation::Callback { raw_url: pos[1].clone() }),
         "callback" if pos.len() == 2 => ControlCommand::Callback { raw_url: pos[1].clone() },
         _ => return Err(format!("invalid command: {}", pos.join(" "))),
@@ -139,13 +176,20 @@ pub fn reconcile_utun_probe(snap: &mut TunnelSnapshot, probe: Option<(String, St
 
 fn now_epoch_secs() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) }
 
-fn resolve_shortcut_target(raw_id: &str) -> Option<(String, String)> {
+pub(crate) fn resolve_shortcut_target(raw_id: &str) -> Option<(String, String)> {
     let q = raw_id.trim();
     match q.to_ascii_lowercase().as_str() {
         "library" => return Some(("library".to_string(), "https://www.lib.szu.edu.cn".to_string())),
         "reimbursement" => return Some(("reimbursement".to_string(), "https://ehall.szu.edu.cn/new/index.html".to_string())),
         _ => {}
     }
+    let q = if q.eq_ignore_ascii_case("cnki") {
+        "szu-cnki-sso"
+    } else if q.eq_ignore_ascii_case("reimburse") {
+        "szu-reimburse-system"
+    } else {
+        q
+    };
     default_shortcuts().into_iter().find(|s| s.id.eq_ignore_ascii_case(q) || s.id.strip_prefix("szu-").is_some_and(|st| st.eq_ignore_ascii_case(q)) || s.name == q).map(|s| (s.id, s.url))
 }
 
@@ -195,7 +239,7 @@ impl ControlBroker {
                 }
                 self.wait_for_connected(guard, "ensure", timeout_secs)
             }
-            ControlCommand::OpenSso { shortcut_id, timeout_secs } => {
+            ControlCommand::OpenSso { shortcut_id, timeout_secs, open_browser } => {
                 let Some((resolved_id, url)) = resolve_shortcut_target(&shortcut_id) else {
                     let snap = self.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     let mut r = ControlResponse::new(false, "open-sso", snap, Some("unknown_shortcut"), format!("unknown shortcut: {shortcut_id}"));
@@ -204,8 +248,19 @@ impl ControlBroker {
                 let mut ensured = self.handle_command(ControlCommand::Ensure { timeout_secs });
                 ensured.action = "open-sso".to_string(); ensured.shortcut_id = Some(resolved_id);
                 if !ensured.ok { return ensured; }
-                if let Err(err) = (self.url_opener)(&url) { ensured.ok = false; ensured.error_code = Some("open_failed".to_string()); ensured.message = err; return ensured; }
-                ensured.target_url = Some(url.clone()); ensured.message = format!("opened {url}"); ensured
+                if open_browser {
+                    if let Err(err) = (self.url_opener)(&url) {
+                        ensured.ok = false;
+                        ensured.error_code = Some("open_failed".to_string());
+                        ensured.message = err;
+                        return ensured;
+                    }
+                    ensured.message = format!("opened {url}");
+                } else {
+                    ensured.message.clone_from(&url);
+                }
+                ensured.target_url = Some(url);
+                ensured
             }
             ControlCommand::Repair { timeout_secs } => {
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -268,20 +323,25 @@ pub fn try_acquire_gui_instance_lock_at(path: &Path) -> Result<Option<GuiInstanc
     }
 }
 
-fn encode_command_line(cmd: &ControlCommand) -> String {
-    match cmd {
+fn encode_command_line(cmd: &ControlCommand) -> Result<String, String> {
+    Ok(match cmd {
         ControlCommand::Status => "status".to_string(), ControlCommand::Disconnect => "disconnect".to_string(), ControlCommand::Shortcuts => "shortcuts".to_string(),
         ControlCommand::Ensure { timeout_secs } => format!("ensure --timeout {timeout_secs}"),
-        ControlCommand::OpenSso { shortcut_id, timeout_secs } => format!("open-sso {shortcut_id} --timeout {timeout_secs}"),
+        ControlCommand::OpenSso { shortcut_id, timeout_secs, open_browser } => {
+            let (id, _) = resolve_shortcut_target(shortcut_id).ok_or("unknown shortcut")?;
+            let flag = if *open_browser { "" } else { " --no-open" };
+            format!("open-sso {id} --timeout {timeout_secs}{flag}")
+        }
         ControlCommand::Repair { timeout_secs } => format!("repair --timeout {timeout_secs}"),
         ControlCommand::Callback { raw_url } => format!("callback {raw_url} --json"),
-    }
+    })
 }
 
 pub fn send_socket_request(socket_path: &Path, cmd: &ControlCommand) -> Result<ControlResponse, String> {
+    let line = encode_command_line(cmd)?;
     let mut stream = UnixStream::connect(socket_path).map_err(|e| e.to_string())?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(65)));
-    writeln!(stream, "{}", encode_command_line(cmd)).map_err(|e| e.to_string())?;
+    writeln!(stream, "{line}").map_err(|e| e.to_string())?;
     stream.flush().map_err(|e| e.to_string())?;
     let mut line = String::new();
     BufReader::new(stream).read_line(&mut line).map_err(|e| e.to_string())?;

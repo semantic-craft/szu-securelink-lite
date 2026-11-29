@@ -1,0 +1,32 @@
+#!/bin/sh
+set -eu
+
+if [ "$#" -gt 1 ]; then
+    echo "usage: scripts/install-cli [path-to-szu-securelink]" >&2
+    exit 2
+fi
+
+binary=${1:-/Applications/荔连.app/Contents/MacOS/szu-securelink}
+case "$binary" in
+    /*) ;;
+    *) binary="$PWD/$binary" ;;
+esac
+if [ ! -f "$binary" ] || [ ! -x "$binary" ]; then
+    echo "install-cli: executable not found: $binary" >&2
+    exit 1
+fi
+
+bin_dir=${SZU_SECURELINK_BIN_DIR:-"$HOME/.local/bin"}
+link="$bin_dir/szu-securelink"
+mkdir -p "$bin_dir"
+if [ -L "$link" ]; then
+    if [ "$(readlink "$link")" != "$binary" ]; then
+        ln -sfn "$binary" "$link"
+    fi
+elif [ -e "$link" ]; then
+    echo "install-cli: destination already exists: $link" >&2
+    exit 1
+else
+    ln -s "$binary" "$link"
+fi
+printf '%s\n' "$link"

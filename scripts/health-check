@@ -45,6 +45,9 @@ EXECUTOR_STAGED = {
 }
 ENGINE_IDENTIFIER = "local.szu.securelink.executor-engine"
 ENGINE_BINARY = ROOT / "out/executor-build/executor-engine"
+APP_BIN_DIR = Path("/Applications/荔连.app/Contents/MacOS")
+APP_ENGINE_BINARY = APP_BIN_DIR / "executor-engine"
+SUPPORT_ENGINE_BINARY = Path.home() / "Library/Application Support/szu-securelink/executor-engine"
 INSTALL_RECEIPTS = ROOT / "out/executor-install"
 HELPER_INSTALL_RECEIPT = ROOT / "out/helper-install"
 
@@ -163,10 +166,14 @@ def check_executor_daemon() -> dict:
 def check_engine_binary() -> dict:
     verdict = {"component": "engine-binary", "state": "missing",
                "repair": "python3 scripts/build-executor && python3 scripts/install-executor --replace"}
-    if not ENGINE_BINARY.is_file():
+    override = os.environ.get("SZU_SECURELINK_ENGINE")
+    candidates = (Path(override).expanduser(),) if override else (
+        ENGINE_BINARY, APP_ENGINE_BINARY, SUPPORT_ENGINE_BINARY)
+    binary = next((path for path in candidates if path.is_file()), None)
+    if binary is None:
         return verdict
     verdict["state"] = "present"
-    run = subprocess.run(["/usr/bin/codesign", "-dvvv", str(ENGINE_BINARY)],
+    run = subprocess.run(["/usr/bin/codesign", "-dvvv", str(binary)],
                          capture_output=True, text=True, timeout=30)
     identifier = None
     cdhash = None
@@ -217,10 +224,31 @@ def check_cas_handler() -> dict:
     return verdict
 
 
+def check_network() -> dict:
+    override = os.environ.get("SZU_SECURELINK_CLI")
+    candidates = (Path(override).expanduser(),) if override else (
+        ROOT / "target/release/szu-securelink", ROOT / "target/debug/szu-securelink",
+        APP_BIN_DIR / "szu-securelink")
+    binary = next((path for path in candidates if path.is_file() and os.access(path, os.X_OK)), None)
+    if binary is None:
+        return {"network_ok": False, "warnings": ["缺少支持 diagnose 的 szu-securelink CLI"]}
+    try:
+        run = subprocess.run([str(binary), "diagnose", "--json"],
+                             capture_output=True, text=True, timeout=60)
+        report = json.loads(run.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        return {"network_ok": False, "warnings": [f"网络诊断执行失败（{type(error).__name__}）"]}
+    if not isinstance(report, dict) or type(report.get("network_ok")) is not bool \
+            or run.returncode != int(not report["network_ok"]):
+        return {"network_ok": False, "warnings": ["CLI 返回了无效的网络诊断结果"]}
+    return report
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.parse_args()
+    parser.add_argument("--network", action="store_true", help="include read-only campus network diagnostics")
+    args = parser.parse_args()
     stamp = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
     components = [check_helper_daemon(), check_executor_daemon(),
                   check_engine_binary(), check_cas_handler()]
@@ -229,6 +257,11 @@ def main() -> int:
               "healthy": not unhealthy, "unhealthy": unhealthy,
               "note": "repair always requires explicit administrator authorization; "
                       "this check never mutates state"}
+    if args.network:
+        report["network"] = check_network()
+        if not report["network"]["network_ok"]:
+            unhealthy.append("network")
+            report["healthy"] = False
     print(json.dumps(report, indent=2, ensure_ascii=False))
     return 0 if not unhealthy else 1
 

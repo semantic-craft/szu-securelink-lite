@@ -20,7 +20,14 @@
 2. **133 条路由装填期防误杀**：macOS 特权执行器顺序执行 133 次 `/sbin/route -n add` 耗时约 11.4 秒。[`src/tunnel_actor.rs`](../src/tunnel_actor.rs) 的纯函数 `step_watchdog_tick` 仅负向超时或正向探测到 `utun` 时迁移状态，严禁在路由装填窗口内误杀 `executor-engine`。
 3. **特权安装与文件安全硬化**：特权守护进程及信任锚点采用临时文件校验后 `rename` 原子替换并设置 `uchg` 不可变标志；IPC 套接字与事务日志严格限制为 `0600` 权限，构建脚本拒绝符号链接跟随（`O_NOFOLLOW`）。
 
-## 4. 验证门禁与实机验收标准
+## 4. CLI、网络诊断与 MCP
+
+- 隧道识别覆盖旧地址池和 `10.6.0.0/15`。Rust 活性探测使用 `ifconfig` 给出的有效对端，缺失时使用校内 DNS `192.168.247.6`。Swift 数据会话以同一个 DNS 地址为 ICMP 探针，`verified` 回执门控无头工作进程的 560 秒会话续期。
+- [`campus_diag`](../src/campus_diag.rs) 通过系统解析器获取 `ehall.szu.edu.cn`、`authserver.szu.edu.cn`、`www1.szu.edu.cn`、`cwpt.szu.edu.cn` 的地址，逐一检查 IPv4 的 Fake-IP 与 `route -n get` 出口，并核对 `scutil --dns` 的补充解析器和 `scutil --proxy` 的系统代理及域名排除。环境代理仅报告变量名。若系统存在公网 IPv6 默认路由，且 `ehall.szu.edu.cn` 有 AAAA 结果，报告潜在 IPv6 绕行。
+- `diagnose --json` 和 `health-check --network` 共用上述诊断。诊断中的 Surge 建议可合并到现有 `[General]` 和 `[Rule]` 配置，`...` 表示现有条目。网络检查全绿时，输出 AGY 独立浏览器分区的首次设备信任验证说明。 [Surge General 配置](https://manual.nssurge.com/profile/general.html)
+- [`mcp_server`](../src/mcp_server.rs) 通过 `szu-securelink mcp` 提供本地 JSON-RPC 2.0 服务，支持按行 stdio 及 `Content-Length` 帧，并按请求格式回包。五个工具复用本地 CLI 控制面或只读诊断。建连工具的 `timeout_secs` 默认 20 秒，范围为 1–60 秒。`campus_open_sso` 默认返回 `target_url` 供宿主在自己的浏览器分区打开，只有 `open_browser: true` 才打开业务页面到系统浏览器。隧道认证仍在官方 CAS 页面完成。 [MCP 生命周期](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle) · [MCP 工具](https://modelcontextprotocol.io/specification/2025-11-25/server/tools)
+
+## 5. 验证门禁与实机验收标准
 
 在仓库根目录运行 [`./scripts/check`](../scripts/check) 即可离线执行完整验证矩阵：
 - Python 离线规划、路由验证器、特权安装器与 C++ 单元回归测试（`unittest discover -s tests`）

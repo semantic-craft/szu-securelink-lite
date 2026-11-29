@@ -8,6 +8,7 @@
 
 pub mod agent_control;
 pub mod async_util;
+pub mod campus_diag;
 pub mod confusion;
 pub mod ctrl;
 pub mod dns;
@@ -15,6 +16,7 @@ pub mod gpui_window;
 pub mod gpui_workbench;
 pub mod host_api;
 pub mod ip_math;
+pub mod mcp_server;
 pub mod shaper;
 pub mod shortcuts;
 pub mod sparkle;

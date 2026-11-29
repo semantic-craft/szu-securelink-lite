@@ -219,7 +219,7 @@ fn test_ip_math_and_shortcuts_and_gpui_workbench() {
     assert_eq!(mask_bytes(&ip.bytes, -5), [0u8; 16]);
 
     let shortcuts = default_shortcuts();
-    assert_eq!(shortcuts.len(), 13);
+    assert_eq!(shortcuts.len(), 14);
     assert!(shortcuts.iter().any(|s| s.id == "szu-reimburse-system"
         && s.url == "http://172.31.134.31/wsyy/frame_container.aspx"
         && s.is_favorite));
@@ -237,6 +237,9 @@ fn test_ip_math_and_shortcuts_and_gpui_workbench() {
     }
 
     let mut vm = WorkbenchViewModel::new();
+    assert!(vm.shortcuts_in_category(crate::shortcuts::ShortcutCategory::CampusAffairs)
+        .iter()
+        .any(|shortcut| shortcut.id == "szu-lwxt"));
     vm.set_connected("utun4", "1.1.96.100");
     assert!(matches!(vm.status, ConnectionStatus::Connected { .. }));
     assert!(vm.toggle_favorite("szu-westlaw"));

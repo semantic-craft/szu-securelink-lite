@@ -43,7 +43,7 @@
 
 - **纯净轻量，无后台监控组件**：移除原厂 Electron 外壳及深大未启用的后台组件（EDR、沙箱、DLP、远程协助），不常驻无关后台守护进程。
 - **荔枝红视觉与独立设置页**：采用深大荔枝红（`#8C2232`）与暖纸双栏布局，顶栏与左侧卡片实时显示连接状态，支持一键 **自动修复**；独立「偏好设置」页统一管理 **程序坞与菜单栏图标常驻模式**、**开机自动启动**、**中英文与三色主题（深大荔枝红 / 竹院青 / 松烟靛）** 以及 **版本检查更新**。
-- **点击服务即自动连网**：内置 13 项深大高频入口（报账系统、办事大厅、内部网、OA、深大图书馆，以及中国知网、HeinOnline、Oxford、Cambridge、北大法宝、Web of Science、Westlaw 机构直达），支持固定 4 项到 macOS 顶部菜单栏。未连接时直接点击任一服务，会自动拉起 CAS 登录并在隧道建好后打开目标页面。
+- **点击服务即自动连网**：内置 14 项深大高频入口（包括网上报账、办事大厅、毕业论文系统、内部网、OA 和图书馆数据库），支持固定 4 项到 macOS 顶部菜单栏。未连接时直接点击任一服务，会自动拉起 CAS 登录并在隧道建好后打开目标页面。
 - **不碰校园网密码**：认证全程在系统默认浏览器的深圳大学官方 CAS 页面完成。客户端只校验一次性 `securelink://` 回跳票据（含防重放与 5 分钟时限），不读取、不存储账号密码。
 
 ## 从源码构建与验证
@@ -66,6 +66,25 @@
 ```sh
 	./scripts/check
 ```
+
+## CLI、网络诊断与 MCP
+
+安装含这些命令的荔连构建后，可在仓库根目录运行 `./scripts/install-cli`，将应用中的 CLI 链接到 `~/.local/bin/szu-securelink`。也可给脚本传入另一个构建的可执行文件路径。
+
+```sh
+szu-securelink status --json
+szu-securelink ensure --timeout 30 --json
+szu-securelink shortcuts --json
+szu-securelink open-sso lwxt --no-open --json
+szu-securelink diagnose --json
+./scripts/health-check --network
+```
+
+`open-sso --no-open` 在隧道就绪后返回 `target_url`，供 Antigravity 内置浏览器打开。可用短别名包括 `lwxt`、`ehall`、`cnki` 和 `reimburse`。`ensure` 与 `open-sso` 在断开时可能发起交互式 CAS 登录。
+
+`diagnose` 读取校内域名解析、Fake-IP、路由出口、补充 DNS、代理和 IPv6 状态。退出码 0 表示 `network_ok` 为真，1 表示存在警告。`health-check --network` 将同一诊断结果附入健康报告。可用 `SZU_SECURELINK_CLI` 指定支持 `diagnose` 的构建，用 `SZU_SECURELINK_ENGINE` 指定需要检查的引擎。
+
+在 MCP 宿主中将 `command` 设为安装后的 CLI 绝对路径，`args` 设为 `["mcp"]`，通过 stdio 接入。服务器提供 `campus_status`、`campus_ensure`、`campus_diagnose`、`campus_shortcuts` 和 `campus_open_sso`。`campus_open_sso` 接收 `shortcut_id`、可选 `timeout_secs` 和可选 `open_browser`，其中 `open_browser` 默认为 `false`。
 
 ## 文档导航
 
@@ -92,7 +111,7 @@ Connecting to the campus network to look up a paper or submit a reimbursement sh
 ### Highlights
 
 - **True macOS Native AppKit UI**: Built with a `#![forbid(unsafe_code)]` Rust domain core and native AppKit (`NSWindow`, `NSSwitch`, `NSPopUpButton`, `NSSearchField`, `?` info-tip popovers, and macOS 26 `NSGlassEffectView`) over a versioned JSON host contract.
-- **Collapsible Campus Workbench & Menu Bar Pins**: Groups 13 campus and library services (Reimbursement System, Campus Intranet, OA, Library, CNKI, HeinOnline, Oxford Scholarship, Cambridge Core, PKULaw, Web of Science, and Westlaw) into collapsible sections with 4 customizable menu-bar pins. Clicking any service while disconnected initiates CAS sign-in and opens the target page as soon as `utun` comes up.
+- **Collapsible Campus Workbench & Menu Bar Pins**: Groups 14 campus and library services, including the graduation thesis system, into collapsible sections with 4 customizable menu-bar pins. Clicking any service while disconnected initiates CAS sign-in and opens the target page as soon as `utun` comes up.
 - **Built-In Self-Repair & Instant `utun` Adoption**: Adopts the campus `utun` interface as soon as `executor-engine` assigns the virtual IPv4 address (`~0.25s` after handshake) and includes a one-click **Auto-Repair** action to clear stale processes and flush DNS cache.
 - **Browser-Only CAS Sign-In**: You sign in only inside your default browser on the official SZU CAS page. The client validates one-time `securelink://` callback tickets and never sees or stores your password.
 

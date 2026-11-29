@@ -209,7 +209,7 @@ import SecureLinkTransport
             engine: bundled,
             socket: "/var/run/local.szu.securelink.helper-executor",
             holdMs: 560_000,
-            pingPeer: "1.1.96.1",
+            pingPeer: "192.168.247.6",
             pingCount: 3,
             digServer: "192.168.247.6",
             digName: "cwpt.szu.edu.cn"

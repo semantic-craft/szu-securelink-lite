@@ -79,7 +79,7 @@ impl TunnelConfig {
     /// Resolves sibling binaries relative to `std::env::current_exe()`.
     #[must_use]
     pub fn from_bundle_env() -> Self {
-        let dir = env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from));
+        let dir = env::current_exe().ok().map(|p| std::fs::canonicalize(&p).unwrap_or(p)).and_then(|p| p.parent().map(PathBuf::from));
         let find_exec = |name: &str| dir.as_ref()?.join(name).is_file().then(|| dir.as_ref().unwrap().join(name));
         Self {
             engine_bin: find_exec("executor-engine").or_else(|| find_exec("szu-openvpn3-data-engine")),
@@ -131,6 +131,10 @@ pub fn parse_engine_active_line(line: &str) -> Option<EngineActiveNotice> {
 /// Parses `/sbin/ifconfig` output to detect an active SZU campus `utun` tunnel interface.
 #[must_use]
 pub fn parse_ifconfig_campus_utun(ifconfig_text: &str) -> Option<EngineActiveNotice> {
+    parse_campus_link(ifconfig_text).map(|(notice, _)| notice)
+}
+
+fn parse_campus_link(ifconfig_text: &str) -> Option<(EngineActiveNotice, Option<&str>)> {
     let mut current_utun: Option<&str> = None;
     for line in ifconfig_text.lines() {
         if !line.starts_with([' ', '\t']) {
@@ -145,9 +149,13 @@ pub fn parse_ifconfig_campus_utun(ifconfig_text: &str) -> Option<EngineActiveNot
             && let Some(vip) = parts.next()
             && parse_ipv4(vip).is_some_and(|ip| !rejected_for_assignment(&ip))
         {
-            let peer = if parts.next() == Some("-->") { parts.next().unwrap_or("") } else { "" };
-            if peer == "1.1.96.1" || vip.starts_with("1.1.") || vip.starts_with("192.168.240.") {
-                return Some(EngineActiveNotice { interface: iface.to_string(), virtual_ipv4: vip.to_string(), dns_server: "192.168.247.6".to_string() });
+            let peer = if parts.next() == Some("-->") { parts.next() } else { None };
+            if matches!(peer, Some("1.1.96.1" | "10.6.0.1"))
+                || ["1.1.", "192.168.240.", "10.6.", "10.7."].iter().any(|prefix| vip.starts_with(prefix))
+            {
+                let peer = peer.filter(|value| *value != vip && parse_ipv4(value).is_some_and(|ip| !rejected_for_assignment(&ip)));
+                let notice = EngineActiveNotice { interface: iface.to_string(), virtual_ipv4: vip.to_string(), dns_server: "192.168.247.6".to_string() };
+                return Some((notice, peer));
             }
         }
     }
@@ -192,11 +200,13 @@ pub fn step_watchdog_tick(state: &mut ActorTunnelState, tick_gen: GenerationId, 
 #[must_use]
 pub fn probe_live_campus_utun() -> Option<EngineActiveNotice> {
     let out = Command::new("/sbin/ifconfig").output().ok()?;
-    let notice = parse_ifconfig_campus_utun(&String::from_utf8_lossy(&out.stdout))?;
-    Command::new("/sbin/ping").args(["-c", "1", "-t", "1", "1.1.96.1"]).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success()).then_some(notice)
+    let interfaces = String::from_utf8_lossy(&out.stdout);
+    let (notice, peer) = parse_campus_link(&interfaces)?;
+    let destination = peer.unwrap_or(&notice.dns_server);
+    Command::new("/sbin/ping").args(["-c", "1", "-t", "1", "-S", &notice.virtual_ipv4, destination]).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success()).then_some(notice)
 }
 
-/// Probes whether `executor-engine` has attached a campus `utun` (`1.1.x.x`) during route setup.
+/// Probes whether `executor-engine` has attached a campus `utun` during route setup.
 #[must_use]
 pub fn probe_connecting_campus_utun() -> Option<EngineActiveNotice> {
     let out = Command::new("/sbin/ifconfig").output().ok()?;

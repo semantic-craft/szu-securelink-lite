@@ -10,6 +10,7 @@ use szu_securelink_rs::agent_control::{
     execute_cli_command, parse_cli_args, send_socket_request, spawn_control_daemon,
     try_acquire_gui_instance_lock_at,
 };
+use szu_securelink_rs::campus_diag::CampusNetworkDiagnostic;
 use szu_securelink_rs::gpui_window::run_desktop_app;
 use szu_securelink_rs::tunnel_actor::{TunnelActor, TunnelConfig};
 
@@ -44,6 +45,28 @@ fn main() {
             let (code, out) = execute_cli_command(command, json);
             println!("{out}");
             exit(code);
+        }
+        Ok(CliInvocation::Diagnose { json }) => {
+            let diagnostic = CampusNetworkDiagnostic::collect();
+            if json {
+                println!("{}", diagnostic.to_json());
+            } else {
+                for line in diagnostic
+                    .warnings
+                    .iter()
+                    .map(String::as_str)
+                    .chain(diagnostic.hints)
+                {
+                    println!("{line}");
+                }
+            }
+            exit(i32::from(!diagnostic.network_ok));
+        }
+        Ok(CliInvocation::Mcp) => {
+            if let Err(error) = szu_securelink_rs::mcp_server::run_stdio() {
+                eprintln!("MCP stdio: {error}");
+                exit(1);
+            }
         }
         Err(err) => {
             eprintln!("{err}");

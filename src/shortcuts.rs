@@ -103,6 +103,7 @@ pub fn default_shortcuts() -> Vec<CampusShortcut> {
         ("szu-finance-sso", "财务服务大厅", "CAS 免登直达智慧财务综合服务平台", FINANCE_CAS_SSO_URL, CampusAffairs, true),
         ("szu-reimburse-system", "网上报账系统", "深圳大学网上自助报账系统（我的票夹/日常与差旅报销）", REIMBURSEMENT_SYSTEM_URL, CampusAffairs, true),
         ("szu-ehall", "办事大厅（一网通办）", "网上办事大厅 ehall.szu.edu.cn", "https://ehall.szu.edu.cn/new/index.html", CampusAffairs, true),
+        ("szu-lwxt", "毕业论文系统", "深大毕业论文管理", "https://ehall.szu.edu.cn/lwxt/sys/homeapp/index.do", CampusAffairs, true),
         ("szu-intranet", "内部网（公文通）", "深圳大学内部网与校园公文通", "https://www1.szu.edu.cn/", CampusAffairs, true),
         ("szu-oa", "OA 系统", "深圳大学协同办公系统", "http://210.39.3.155:9090/goLogin.do", CampusAffairs, true),
         ("szu-library", "深大图书馆", "深圳大学图书馆与数据库导航", "http://www.lib.szu.edu.cn/", CampusAffairs, true),

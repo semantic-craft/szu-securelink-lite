@@ -45,6 +45,7 @@ fn cli_argument_parsing_covers_subcommands_and_flags() {
             command: ControlCommand::OpenSso {
                 shortcut_id: "library".to_string(),
                 timeout_secs: 20,
+                open_browser: true,
             },
             json: true,
         })
@@ -179,6 +180,7 @@ fn open_sso_waits_for_tunnel_and_opens_target_once() {
         b_open.handle_command(ControlCommand::OpenSso {
             shortcut_id: "library".to_string(),
             timeout_secs: 5,
+            open_browser: true,
         })
     });
 
@@ -200,6 +202,7 @@ fn open_sso_waits_for_tunnel_and_opens_target_once() {
     let reimb = broker.handle_command(ControlCommand::OpenSso {
         shortcut_id: "reimbursement".to_string(),
         timeout_secs: 5,
+        open_browser: true,
     });
     assert!(reimb.ok);
     assert_eq!(
@@ -217,9 +220,29 @@ fn open_sso_waits_for_tunnel_and_opens_target_once() {
     let bad = broker.handle_command(ControlCommand::OpenSso {
         shortcut_id: "no-such-shortcut".to_string(),
         timeout_secs: 5,
+        open_browser: true,
     });
     assert!(!bad.ok);
     assert_eq!(bad.error_code.as_deref(), Some("unknown_shortcut"));
+
+    for (alias, expected_id, expected_url) in [
+        ("lwxt", "szu-lwxt", "https://ehall.szu.edu.cn/lwxt/sys/homeapp/index.do"),
+        ("ehall", "szu-ehall", "https://ehall.szu.edu.cn/new/index.html"),
+        ("cnki", "szu-cnki-sso", szu_securelink_rs::shortcuts::CNKI_SZU_URL),
+        ("reimburse", "szu-reimburse-system", "http://172.31.134.31/wsyy/frame_container.aspx"),
+    ] {
+        for id in [alias, expected_id] {
+            let invocation = parse_cli_args(&vec_args(&["open-sso", id, "--no-open", "--json"])).unwrap();
+            let CliInvocation::Cli { command, json: true } = invocation else {
+                panic!("expected JSON open-sso invocation");
+            };
+            let response = broker.handle_command(command);
+            assert!(response.ok);
+            assert_eq!(response.shortcut_id.as_deref(), Some(expected_id));
+            assert_eq!(response.target_url.as_deref(), Some(expected_url));
+        }
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 
 #[test]
