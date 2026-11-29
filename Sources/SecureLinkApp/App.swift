@@ -342,6 +342,7 @@ import SecureLinkTransport
                             var lastReceipt: OpenVPNDataSession.Receipt?
                             var hadVerifiedSession = false
                             var transientRetriesUsed = 0
+                            try await OpenVPNDataSession.waitForExecutorTeardown(settleNanoseconds: 0)
                             while true {
                                 let input = try BackendHandshakePreparation.prepare(session: self.backendSession, configuration: configuration,
                                     identityDirectory: identityDirectory,
@@ -405,10 +406,10 @@ import SecureLinkTransport
                                 case .renewAfterNanoseconds(let delay):
                                     hadVerifiedSession = true
                                     transientRetriesUsed = 0
-                                    try await Task.sleep(nanoseconds: delay)
+                                    try await OpenVPNDataSession.waitForExecutorTeardown(settleNanoseconds: delay)
                                 case .retryTransientFailureAfterNanoseconds(let delay):
                                     transientRetriesUsed += 1
-                                    try await Task.sleep(nanoseconds: delay)
+                                    try await OpenVPNDataSession.waitForExecutorTeardown(settleNanoseconds: delay)
                                 case .stop:
                                     break
                                 }

@@ -309,4 +309,33 @@ final class OpenVPNDataSessionTests: XCTestCase {
             .stop
         )
     }
+
+    func testWaitForExecutorTeardownPollsUntilExitAndBoundsMaxPolls() async throws {
+        final class Counter: @unchecked Sendable {
+            var calls = 0
+        }
+        let exiting = Counter()
+        try await OpenVPNDataSession.waitForExecutorTeardown(
+            isExecutorRunning: {
+                exiting.calls += 1
+                return exiting.calls < 3
+            },
+            pollIntervalNanoseconds: 1_000_000,
+            maxPolls: 10,
+            settleNanoseconds: 1_000_000
+        )
+        XCTAssertEqual(exiting.calls, 3)
+
+        let stuck = Counter()
+        try await OpenVPNDataSession.waitForExecutorTeardown(
+            isExecutorRunning: {
+                stuck.calls += 1
+                return true
+            },
+            pollIntervalNanoseconds: 1_000_000,
+            maxPolls: 4,
+            settleNanoseconds: 0
+        )
+        XCTAssertEqual(stuck.calls, 4)
+    }
 }

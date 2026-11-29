@@ -293,4 +293,36 @@ public enum OpenVPNDataSession {
         }
         return .stop
     }
+
+    public static func defaultExecutorRunningProbe() -> Bool {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        process.arguments = ["-f", "/Library/PrivilegedHelperTools/local.szu.securelink.helper-executor"]
+        process.standardOutput = Pipe()
+        process.standardError = Pipe()
+        do {
+            try process.run()
+            process.waitUntilExit()
+            return process.terminationStatus == 0
+        } catch {
+            return false
+        }
+    }
+
+    public static func waitForExecutorTeardown(
+        isExecutorRunning: @escaping @Sendable () -> Bool = defaultExecutorRunningProbe,
+        pollIntervalNanoseconds: UInt64 = 500_000_000,
+        maxPolls: Int = 40,
+        settleNanoseconds: UInt64 = 1_500_000_000
+    ) async throws {
+        for _ in 0..<max(1, maxPolls) {
+            try Task.checkCancellation()
+            let running = await Task.detached(priority: .utility) { isExecutorRunning() }.value
+            if !running { break }
+            try await Task.sleep(nanoseconds: pollIntervalNanoseconds)
+        }
+        if settleNanoseconds > 0 {
+            try await Task.sleep(nanoseconds: settleNanoseconds)
+        }
+    }
 }
