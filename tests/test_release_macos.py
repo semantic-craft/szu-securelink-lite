@@ -111,22 +111,23 @@ exit 0
     )
 
     make_executable(
+        stub_bin / "macos-notary",
+        """#!/bin/sh
+set -eu
+printf 'macos-notary %s\\n' "$*" >> "$STUB_LOG"
+if [ -n "${STUB_NOTARY_ERR:-}" ]; then
+  printf '%s\\n' "$STUB_NOTARY_ERR" >&2
+fi
+exit "${STUB_NOTARY_EXIT:-0}"
+""",
+    )
+
+    make_executable(
         stub_bin / "xcrun",
         """#!/bin/sh
 set -eu
 printf 'xcrun %s\\n' "$*" >> "$STUB_LOG"
-case "${1:-}:${2:-}" in
-  notarytool:submit)
-    exit "${STUB_NOTARY_EXIT:-0}"
-    ;;
-  stapler:staple)
-    exit "${STUB_STAPLE_EXIT:-0}"
-    ;;
-  stapler:validate)
-    exit "${STUB_VALIDATE_EXIT:-0}"
-    ;;
-esac
-exit 1
+exit 99
 """,
     )
 
@@ -135,9 +136,7 @@ exit 1
         """#!/bin/sh
 set -eu
 printf 'spctl %s\\n' "$*" >> "$STUB_LOG"
-printf '%s\\n' "${STUB_SPCTL_OUT:-accepted
-source=Notarized Developer ID}" >&2
-exit "${STUB_SPCTL_EXIT:-0}"
+exit 99
 """,
     )
 
@@ -284,10 +283,7 @@ class ReleaseMacOSTests(unittest.TestCase):
             )
             self.assertEqual(p_home.returncode, 0, p_home.stdout + p_home.stderr)
             calls_1 = log_file.read_text(encoding="utf-8").splitlines()
-            self.assertTrue(
-                any("notarytool submit " in c and "--keychain-profile home-local-profile" in c for c in calls_1),
-                calls_1,
-            )
+            self.assertIn(f"macos-notary submit {app} --profile home-local-profile", calls_1)
 
             # PATH macos-notary-profile overrides $HOME/.local/bin/macos-notary-profile.
             log_file.write_text("", encoding="utf-8")
@@ -302,10 +298,7 @@ class ReleaseMacOSTests(unittest.TestCase):
             )
             self.assertEqual(p_path.returncode, 0, p_path.stdout + p_path.stderr)
             calls_2 = log_file.read_text(encoding="utf-8").splitlines()
-            self.assertTrue(
-                any("notarytool submit " in c and "--keychain-profile path-helper-profile" in c for c in calls_2),
-                calls_2,
-            )
+            self.assertIn(f"macos-notary submit {app} --profile path-helper-profile", calls_2)
 
             # NOTARY_PROFILE overrides macos-notary-profile.
             log_file.write_text("", encoding="utf-8")
@@ -319,12 +312,9 @@ class ReleaseMacOSTests(unittest.TestCase):
             )
             self.assertEqual(p_env.returncode, 0, p_env.stdout + p_env.stderr)
             calls_3 = log_file.read_text(encoding="utf-8").splitlines()
-            self.assertTrue(
-                any("notarytool submit " in c and "--keychain-profile env-override-profile" in c for c in calls_3),
-                calls_3,
-            )
+            self.assertIn(f"macos-notary submit {app} --profile env-override-profile", calls_3)
 
-    def test_direct_notarytool_staple_spctl_zip_checksums_and_ls_cleanup(self) -> None:
+    def test_macos_notary_direct_submit_zip_checksums_and_ls_cleanup(self) -> None:
         with tempfile.TemporaryDirectory(prefix="szu-direct-") as tmp:
             root = Path(tmp).resolve()
             app = build_minimal_app(root)
@@ -343,20 +333,8 @@ class ReleaseMacOSTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
             calls = log_file.read_text(encoding="utf-8").splitlines()
-            submit_idx = next(
-                (i for i, c in enumerate(calls) if c.startswith("xcrun notarytool submit ") and "--keychain-profile direct-profile" in c),
-                -1,
-            )
-            staple_idx = next((i for i, c in enumerate(calls) if c == f"xcrun stapler staple {app}"), -1)
-            validate_idx = next((i for i, c in enumerate(calls) if c == f"xcrun stapler validate {app}"), -1)
-            spctl_idx = next(
-                (i for i, c in enumerate(calls) if c == f"spctl --assess --type execute --verbose=4 {app}"),
-                -1,
-            )
-            self.assertGreaterEqual(submit_idx, 0, calls)
-            self.assertGreater(staple_idx, submit_idx, calls)
-            self.assertGreater(validate_idx, staple_idx, calls)
-            self.assertGreater(spctl_idx, validate_idx, calls)
+            self.assertIn(f"macos-notary submit {app} --profile direct-profile", calls)
+            self.assertFalse(any(c.startswith(("xcrun ", "spctl ")) for c in calls), calls)
             self.assertIn(f"lsregister -u {app}", calls)
 
             zips = list(out_dir.glob("SZU-SecureLink-v0.2.3-macOS-*.zip"))
@@ -372,45 +350,63 @@ class ReleaseMacOSTests(unittest.TestCase):
             )
             self.assertEqual(verify_sum.returncode, 0, verify_sum.stdout + verify_sum.stderr)
 
-    def test_spctl_rejects_unnotarized_output_and_wrapper_submits_with_profile(self) -> None:
+    def test_missing_or_failing_macos_notary_aborts_before_archiving(self) -> None:
         with tempfile.TemporaryDirectory(prefix="szu-wrapper-") as tmp:
             root = Path(tmp).resolve()
             app = build_minimal_app(root)
+            home = root / "home"
             stub_bin, log_file = create_stub_toolchain(root)
             make_executable(stub_bin / "macos-notary-profile", "#!/bin/sh\necho wrapper-profile\n")
-            make_executable(
-                stub_bin / "macos-notary",
-                '#!/bin/sh\nset -eu\nprintf \'macos-notary %s\\n\' "$*" >> "$STUB_LOG"\n',
-            )
 
+            # Missing macos-notary on PATH and $HOME/.local/bin must fail loudly without fallback.
+            (stub_bin / "macos-notary").unlink()
+            missing = subprocess.run(
+                [str(RELEASE_SCRIPT), "--app", str(app), "--out-dir", str(root / "dist-missing")],
+                cwd=REPO_ROOT,
+                env=make_env(stub_bin, log_file, home),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn("macos-notary", missing.stderr)
+            self.assertEqual(list((root / "dist-missing").glob("*.zip")), [])
+
+            # Fallback discovery at $HOME/.local/bin/macos-notary succeeds, and failure aborts before zipping.
+            local_notary = home / ".local" / "bin" / "macos-notary"
+            make_executable(
+                local_notary,
+                '#!/bin/sh\nset -eu\nprintf \'local-macos-notary %s\\n\' "$*" >> "$STUB_LOG"\n'
+                'if [ -n "${STUB_NOTARY_ERR:-}" ]; then printf \'%s\\n\' "$STUB_NOTARY_ERR" >&2; fi\n'
+                'exit "${STUB_NOTARY_EXIT:-0}"\n',
+            )
             ok = subprocess.run(
                 [str(RELEASE_SCRIPT), "--app", str(app), "--out-dir", str(root / "dist-ok")],
                 cwd=REPO_ROOT,
-                env=make_env(stub_bin, log_file, root / "home"),
+                env=make_env(stub_bin, log_file, home),
                 capture_output=True,
                 text=True,
                 check=False,
             )
             self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
             calls = log_file.read_text(encoding="utf-8").splitlines()
-            self.assertIn(f"macos-notary submit {app} --profile wrapper-profile", calls)
-            self.assertIn(f"spctl --assess --type execute --verbose=4 {app}", calls)
+            self.assertIn(f"local-macos-notary submit {app} --profile wrapper-profile", calls)
 
-            bad_spctl = subprocess.run(
+            failed = subprocess.run(
                 [str(RELEASE_SCRIPT), "--app", str(app), "--out-dir", str(root / "dist-bad")],
                 cwd=REPO_ROOT,
                 env=make_env(
                     stub_bin,
                     log_file,
-                    root / "home",
-                    {"STUB_SPCTL_EXIT": "0", "STUB_SPCTL_OUT": "accepted\nsource=Developer ID"},
+                    home,
+                    {"STUB_NOTARY_EXIT": "1", "STUB_NOTARY_ERR": "Gatekeeper spctl assessment failed: Notarized Developer ID missing"},
                 ),
                 capture_output=True,
                 text=True,
                 check=False,
             )
-            self.assertNotEqual(bad_spctl.returncode, 0)
-            self.assertIn("Notarized Developer ID", bad_spctl.stderr)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn("Notarized Developer ID", failed.stderr)
             self.assertEqual(list((root / "dist-bad").glob("*.zip")), [])
 
     def test_install_flag_installs_atomically_and_build_app_notarize_requires_dev_id(self) -> None:

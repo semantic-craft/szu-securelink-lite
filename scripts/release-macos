@@ -141,13 +141,9 @@ preflight_app_bundle() {
     done
 }
 
-submit_dir=""
 install_stage=""
 app=""
 cleanup() {
-    if [ -n "$submit_dir" ] && [ -d "$submit_dir" ]; then
-        rm -rf "$submit_dir"
-    fi
     if [ -n "$install_stage" ] && [ -e "$install_stage" ]; then
         rm -rf "$install_stage"
     fi
@@ -198,40 +194,12 @@ if command -v macos-notary >/dev/null 2>&1; then
     notary_bin=$(command -v macos-notary)
 elif [ -n "${HOME:-}" ] && [ -x "$HOME/.local/bin/macos-notary" ]; then
     notary_bin="$HOME/.local/bin/macos-notary"
-fi
-
-if [ -n "$notary_bin" ]; then
-    "$notary_bin" submit "$app" --profile "$notary_profile"
 else
-    submit_dir=$(mktemp -d "${TMPDIR:-/tmp}/szu-notarization.XXXXXX")
-    submit_zip="$submit_dir/submit.zip"
-    ditto -c -k --sequesterRsrc --keepParent "$app" "$submit_zip"
-    submit_out=$(xcrun notarytool submit "$submit_zip" --keychain-profile "$notary_profile" --wait 2>&1) || {
-        printf '%s\n' "$submit_out" >&2
-        echo "release-macos: notarytool submit failed" >&2
-        exit 1
-    }
-    [ -z "$submit_out" ] || printf '%s\n' "$submit_out"
-    if printf '%s\n' "$submit_out" | grep -qiE 'status:[[:space:]]*(Invalid|Rejected)\b'; then
-        echo "release-macos: notarization rejected by Apple Notary Service" >&2
-        exit 1
-    fi
-    rm -rf "$submit_dir"
-    submit_dir=""
-    xcrun stapler staple "$app"
-    xcrun stapler validate "$app"
+    echo "release-macos: macos-notary not found on PATH or \$HOME/.local/bin/macos-notary" >&2
+    exit 1
 fi
 
-spctl_out=$(spctl --assess --type execute --verbose=4 "$app" 2>&1) || {
-    printf '%s\n' "$spctl_out" >&2
-    echo "release-macos: Gatekeeper spctl assessment failed" >&2
-    exit 1
-}
-printf '%s\n' "$spctl_out" | grep -q "Notarized Developer ID" || {
-    printf '%s\n' "$spctl_out" >&2
-    echo "release-macos: spctl did not report Notarized Developer ID" >&2
-    exit 1
-}
+"$notary_bin" submit "$app" --profile "$notary_profile"
 
 arch=$(uname -m)
 zip_name="SZU-SecureLink-v${bundle_version}-macOS-${arch}.zip"
