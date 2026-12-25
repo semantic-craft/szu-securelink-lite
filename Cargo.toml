@@ -6,7 +6,7 @@ name = "szu-securelink-rs"
 version = "0.2.4"
 edition = "2024"
 description = "Pure-Rust Zero-Trust tunnel core and native macOS AppKit host for SZU SecureLink"
-license = "MIT"
+license-file = "LICENSE"
 default-run = "szu-securelink"
 
 [lib]
