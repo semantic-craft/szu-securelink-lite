@@ -8,7 +8,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::gpui_window::{GUIDE_URL, WorkbenchWindow};
+use super::window::{GUIDE_URL, WorkbenchWindow};
 use crate::gpui_workbench::{
     ABOUT_ATTRIBUTION_TEXT, APP_CHINESE_NAME, APP_VERSION, ConnectionStatus, UiLocale, UiScheme,
     WorkbenchRoute,

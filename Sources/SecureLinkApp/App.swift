@@ -122,14 +122,16 @@ import SecureLinkTransport
     init(
         catalog: ShortcutCatalogStore? = nil,
         chrome: WorkbenchChromeStore? = nil,
-        shortcutsFallbackURL: URL = ShortcutCatalogStore.defaultShortcutsFileURL
+        shortcutsFallbackURL: URL = ShortcutCatalogStore.defaultShortcutsFileURL,
+        headlessWorkerMode: Bool = ProcessInfo.processInfo.arguments.contains("--headless-tunnel-worker")
     ) {
         self.catalog = catalog
         self.chrome = chrome
         self.shortcutsFallbackURL = shortcutsFallbackURL
+        self.headlessWorkerMode = headlessWorkerMode
     }
 
-    let headlessWorkerMode = ProcessInfo.processInfo.arguments.contains("--headless-tunnel-worker")
+    let headlessWorkerMode: Bool
     private var headlessWorkerStarted = false
     func emitWorkerLine(_ line: String) {
         guard headlessWorkerMode, let data = (line + "\n").data(using: .utf8) else { return }
@@ -273,6 +275,19 @@ import SecureLinkTransport
             } catch { self.finishCAS(id, url: nil) }
         }
     }
+    func fetchConfiguration(_ attempt: BackendNetworkConfigurationAttempt) async throws -> BackendNetworkConfiguration {
+        if headlessWorkerMode {
+            let configuration = try await attempt.perform()
+            try Task.checkCancellation()
+            return configuration
+        }
+        let (configuration, collection) = try await attempt.performCollectingResources()
+        try Task.checkCancellation()
+        workbenchResources = collection.resources
+        catalog?.syncWithWorkbench(workbenchResources)
+        return configuration
+    }
+
     private func authenticateBackend(_ credential: PendingCASCredential) {
         guard mayStart(), backendSession.begin() else { return }
         running = true
@@ -309,17 +324,7 @@ import SecureLinkTransport
                         input: BackendNetworkInput(),
                         identityDirectory: identityDirectory
                     )
-                    let configuration: BackendNetworkConfiguration
-                    if self.headlessWorkerMode {
-                        configuration = try await attempt.perform()
-                        try Task.checkCancellation()
-                    } else {
-                        let (fetchedConfig, resourceCollection) = try await attempt.performCollectingResources()
-                        try Task.checkCancellation()
-                        configuration = fetchedConfig
-                        self.workbenchResources = resourceCollection.resources
-                        self.catalog?.syncWithWorkbench(self.workbenchResources)
-                    }
+                    let configuration = try await self.fetchConfiguration(attempt)
                     self.setConnectionPhase("backend-configuration-received")
                     if let session = self.dataSessionEngine {
                         self.status = .connecting
@@ -371,7 +376,7 @@ import SecureLinkTransport
                                                     NSWorkspace.shared.open(pendingURL)
                                                 }
                                             }
-                                            if self.workbenchResources.isEmpty,
+                                            if !self.headlessWorkerMode, let catalog = self.catalog, self.workbenchResources.isEmpty,
                                                let refreshAttempt = try? BackendNetworkConfigurationAttempt.prepare(
                                                    from: self.backendSession,
                                                    nowMilliseconds: Int64(Date().timeIntervalSince1970 * 1000),
@@ -382,7 +387,7 @@ import SecureLinkTransport
                                                 guard self.generation == id else { return }
                                                 if !refreshed.resources.isEmpty {
                                                     self.workbenchResources = refreshed.resources
-                                                    self.catalog?.syncWithWorkbench(self.workbenchResources)
+                                                    catalog.syncWithWorkbench(self.workbenchResources)
                                                 }
                                             }
                                         }

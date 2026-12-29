@@ -352,11 +352,12 @@ pub fn send_socket_request(socket_path: &Path, cmd: &ControlCommand) -> Result<C
     let (ui_tx, ui_rx) = async_util::unbounded::<SessionEvent>();
     let (broker, tee_broker) = { let b = ControlBroker::new(actor); (b.clone(), b) };
     thread::spawn(move || while let Ok(ev) = actor_events.recv_blocking() { tee_broker.ingest_event(&ev); let _ = ui_tx.try_send(ev); });
+    // Bind before returning so callers can connect immediately. UI forwarding is independent.
+    if let Some(parent) = socket_path.parent() { let _ = fs::create_dir_all(parent); let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700)); }
+    if socket_path.exists() { if UnixStream::connect(&socket_path).is_ok() { return ui_rx; } let _ = fs::remove_file(&socket_path); }
+    let Ok(listener) = UnixListener::bind(&socket_path) else { return ui_rx };
+    let _ = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600));
     thread::spawn(move || {
-        if let Some(parent) = socket_path.parent() { let _ = fs::create_dir_all(parent); let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700)); }
-        if socket_path.exists() { if UnixStream::connect(&socket_path).is_ok() { return; } let _ = fs::remove_file(&socket_path); }
-        let Ok(listener) = UnixListener::bind(&socket_path) else { return };
-        let _ = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600));
         for stream in listener.incoming().flatten() {
             let b = broker.clone();
             thread::spawn(move || {

@@ -21,3 +21,6 @@ path = "src/main.rs"
 serde_json = "1.0"
 szu-host-macos = { path = "crates/host-macos" }
 tray-icon = "0.26.1"
+
+[dev-dependencies]
+wait-timeout = "0.2.1"

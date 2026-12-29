@@ -478,47 +478,60 @@ public actor BackendNetworkConfigurationAttempt: CustomStringConvertible, Custom
     private let input: BackendNetworkInput
     private let sessionUsername: String?
     private let identityDirectory: URL?
+    private let materialOverride: BackendPublicMaterial?
+    private let sessionConfiguration: URLSessionConfiguration?
     private init(accessToken: String, input: BackendNetworkInput, sessionUsername: String?,
-                 identityDirectory: URL? = nil) {
+                 identityDirectory: URL?, material: BackendPublicMaterial?, sessionConfiguration: URLSessionConfiguration?) {
         self.accessToken = accessToken
         self.input = input
         self.sessionUsername = sessionUsername
         self.identityDirectory = identityDirectory
+        self.materialOverride = material
+        self.sessionConfiguration = sessionConfiguration
     }
     public nonisolated var description: String { "BackendNetworkConfigurationAttempt(redacted; single attempt)" }
     public nonisolated var debugDescription: String { description }
     public nonisolated var customMirror: Mirror { Mirror(self, children: ["request": "redacted"]) }
     public static func prepare(from session: BackendAuthenticationSession, nowMilliseconds: Int64,
                                input: BackendNetworkInput, identityDirectory: URL? = nil) throws -> BackendNetworkConfigurationAttempt {
+        try prepare(from: session, nowMilliseconds: nowMilliseconds, input: input, identityDirectory: identityDirectory,
+                    material: nil, sessionConfiguration: nil)
+    }
+    static func prepare(from session: BackendAuthenticationSession, nowMilliseconds: Int64,
+                        input: BackendNetworkInput, identityDirectory: URL? = nil,
+                        material: BackendPublicMaterial?, sessionConfiguration: URLSessionConfiguration?) throws -> BackendNetworkConfigurationAttempt {
         let username = session.identity?.username
         return try session.withAccessToken(nowMilliseconds: nowMilliseconds) {
             BackendNetworkConfigurationAttempt(accessToken: $0, input: input, sessionUsername: username,
-                                               identityDirectory: identityDirectory)
+                                               identityDirectory: identityDirectory, material: material,
+                                               sessionConfiguration: sessionConfiguration)
         }
     }
-    public func perform() async throws -> BackendNetworkConfiguration {
-        try await performCollectingResources().configuration
-    }
 
-    /// Performs the authenticated round trip and additionally collects the
-    /// workbench quick-access resources (getApplications with the vpn token).
-    /// Resource collection is fail-soft: a failure records the reason and
-    /// never blocks the configuration itself.
-    public func performCollectingResources() async throws -> (configuration: BackendNetworkConfiguration, resources: WorkbenchResourceCollection) {
+    private func fetchNetworkConfiguration() async throws -> (
+        configuration: BackendNetworkConfiguration, material: BackendPublicMaterial, token: String, scope: String
+    ) {
         guard let token = accessToken else { throw BackendSessionError.unavailable }
         accessToken = nil
         try Task.checkCancellation()
-        let material = try BackendPublicMaterial.production()
+        let material = try materialOverride ?? BackendPublicMaterial.production()
         let scope = try BackendPublicEnvelope.serverScope(material: material, timestamp: String(Int64(Date().timeIntervalSince1970 * 1000)))
         let data = try await BackendDiscovery.request(material: material, operation: .networkConfig, payload: input.payload,
-                                                      accessToken: token, serverScope: scope)
+                                                      accessToken: token, serverScope: scope, configuration: sessionConfiguration)
         try Task.checkCancellation()
         let configuration = try BackendNetworkConfiguration.parse(data, serverScope: scope, accessToken: token)
-        let collection = await Self.collectResources(
-            material: material, accessToken: token, serverScope: scope,
-            org: input.org, username: input.username ?? sessionUsername,
-            deviceId: input.deviceId ?? (identityDirectory.flatMap { try? NativeDeviceIdentity.loadOrCreate(directory: $0).value })
-        )
+        return (configuration, material, token, scope)
+    }
+
+    /// Tunnel workers need only initConfig to start the data session.
+    public func perform() async throws -> BackendNetworkConfiguration {
+        try await fetchNetworkConfiguration().configuration
+    }
+
+    /// The workbench waits for getApplications but keeps the configuration if collection fails.
+    public func performCollectingResources() async throws -> (configuration: BackendNetworkConfiguration, resources: WorkbenchResourceCollection) {
+        let (configuration, material, token, scope) = try await fetchNetworkConfiguration()
+        let collection = await collectResources(material: material, token: token, scope: scope)
         return (configuration, collection)
     }
 
@@ -529,14 +542,19 @@ public actor BackendNetworkConfigurationAttempt: CustomStringConvertible, Custom
             return collection
         }
         accessToken = nil
-        let material = try? BackendPublicMaterial.production()
+        let material = try? materialOverride ?? BackendPublicMaterial.production()
         let scope = material.flatMap {
             try? BackendPublicEnvelope.serverScope(material: $0, timestamp: String(Int64(Date().timeIntervalSince1970 * 1000)))
         }
-        return await Self.collectResources(
+        return await collectResources(material: material, token: token, scope: scope)
+    }
+
+    private func collectResources(material: BackendPublicMaterial?, token: String, scope: String?) async -> WorkbenchResourceCollection {
+        await Self.collectResources(
             material: material, accessToken: token, serverScope: scope,
             org: input.org, username: input.username ?? sessionUsername,
-            deviceId: input.deviceId ?? (identityDirectory.flatMap { try? NativeDeviceIdentity.loadOrCreate(directory: $0).value })
+            deviceId: input.deviceId ?? (identityDirectory.flatMap { try? NativeDeviceIdentity.loadOrCreate(directory: $0).value }),
+            configuration: sessionConfiguration
         )
     }
 
@@ -546,7 +564,8 @@ public actor BackendNetworkConfigurationAttempt: CustomStringConvertible, Custom
         serverScope: String? = nil,
         org: String = "szu",
         username: String?,
-        deviceId: String?
+        deviceId: String?,
+        configuration: URLSessionConfiguration? = nil
     ) async -> WorkbenchResourceCollection {
         var collection = WorkbenchResourceCollection()
         guard let username, let deviceId,
@@ -560,7 +579,7 @@ public actor BackendNetworkConfigurationAttempt: CustomStringConvertible, Custom
             collection.resources = try await BackendResources.fetch(
                 material: resolvedMaterial, accessToken: accessToken,
                 org: org, username: username, deviceId: deviceId, system: "3",
-                serverScope: serverScope
+                serverScope: serverScope, configuration: configuration
             )
         } catch let error as BackendResourcesError {
             collection.failure = String(describing: error)

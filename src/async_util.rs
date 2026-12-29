@@ -6,7 +6,9 @@
 #![forbid(unsafe_code)]
 
 use std::collections::VecDeque;
+pub use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Debug)]
 struct ChannelInner<T> {
@@ -72,6 +74,29 @@ impl<T> Receiver<T> {
         guard.queue.pop_front().ok_or(RecvError)
     }
 
+    /// Waits up to `timeout` for an item, draining queued items even after disconnect.
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<T, RecvTimeoutError> {
+        let start = Instant::now();
+        let (lock, cv) = &*self.inner;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(item) = guard.queue.pop_front() {
+                return Ok(item);
+            }
+            if guard.senders == 0 {
+                return Err(RecvTimeoutError::Disconnected);
+            }
+            // Spurious wakeups and competing receivers share the original budget.
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return Err(RecvTimeoutError::Timeout);
+            }
+            (guard, _) = cv
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
     /// Blocks the current thread until an item arrives or all [`Sender`]s are dropped.
     pub fn recv_blocking(&self) -> Result<T, RecvError> {
         let (lock, cv) = &*self.inner;
@@ -104,4 +129,43 @@ pub fn unbounded<T>() -> (Sender<T>, Receiver<T>) {
         },
         Receiver { inner },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recv_timeout_expires_with_live_sender_and_allows_retry() {
+        let (tx, rx) = unbounded();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(1)),
+            Err(RecvTimeoutError::Timeout)
+        );
+        tx.try_send(42).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::ZERO), Ok(42));
+    }
+
+    #[test]
+    fn recv_timeout_drains_queue_before_reporting_disconnect() {
+        let (tx, rx) = unbounded();
+        tx.try_send(1).unwrap();
+        tx.try_send(2).unwrap();
+        drop(tx);
+        assert_eq!(rx.recv_timeout(Duration::ZERO), Ok(1));
+        assert_eq!(rx.recv_timeout(Duration::ZERO), Ok(2));
+        assert_eq!(
+            rx.recv_timeout(Duration::ZERO),
+            Err(RecvTimeoutError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn recv_timeout_receives_from_another_thread() {
+        let (tx, rx) = unbounded();
+        let sender = std::thread::spawn(move || tx.try_send(7).unwrap());
+        let received = rx.recv_timeout(Duration::from_secs(5));
+        sender.join().unwrap();
+        assert_eq!(received, Ok(7));
+    }
 }

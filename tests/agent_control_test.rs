@@ -1,13 +1,15 @@
 #![forbid(unsafe_code)]
 
-use szu_securelink_rs::async_util;
+mod common;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+use szu_securelink_rs::async_util;
 use szu_securelink_rs::agent_control::{
     CliInvocation, ControlBroker, ControlCommand, ControlResponse, TunnelPhase, TunnelSnapshot,
     apply_event_to_snapshot, parse_cli_args, reconcile_utun_probe, send_socket_request,
@@ -16,6 +18,7 @@ use szu_securelink_rs::agent_control::{
 use szu_securelink_rs::tunnel_actor::{
     EngineActiveNotice, GenerationId, SessionCommand, SessionEvent, TunnelHandle,
 };
+use wait_timeout::ChildExt;
 
 fn vec_args(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| (*s).to_string()).collect()
@@ -125,12 +128,22 @@ fn concurrent_ensure_coalesces_into_single_actor_connect() {
     let (handle, rx) = TunnelHandle::channel();
     let broker = ControlBroker::with_opener(handle, Arc::new(|_| Ok(())));
 
-    let b1 = broker.clone();
-    let t1 = thread::spawn(move || b1.handle_command(ControlCommand::Ensure { timeout_secs: 5 }));
-    let b2 = broker.clone();
-    let t2 = thread::spawn(move || b2.handle_command(ControlCommand::Ensure { timeout_secs: 5 }));
+    let start = Arc::new(Barrier::new(2));
+    let ensure = || {
+        let broker = broker.clone();
+        let start = start.clone();
+        thread::spawn(move || {
+            start.wait();
+            broker.handle_command(ControlCommand::Ensure { timeout_secs: 5 })
+        })
+    };
+    let t1 = ensure();
+    let t2 = ensure();
 
-    thread::sleep(Duration::from_millis(40));
+    let first = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("concurrent ensure did not issue Connect within 5s");
+    assert!(matches!(first, SessionCommand::Connect { .. }));
     broker.ingest_event(&SessionEvent::ConnectingPhase {
         generation: GenerationId(1),
         phase: "connecting".to_string(),
@@ -149,7 +162,7 @@ fn concurrent_ensure_coalesces_into_single_actor_connect() {
     assert!(r1.ok && r1.snapshot.connected);
     assert!(r2.ok && r2.snapshot.connected);
 
-    let mut connect_count = 0;
+    let mut connect_count = 1; // Already received and checked the first Connect.
     while let Ok(cmd) = rx.try_recv() {
         if matches!(cmd, SessionCommand::Connect { .. }) {
             connect_count += 1;
@@ -160,7 +173,7 @@ fn concurrent_ensure_coalesces_into_single_actor_connect() {
 
 #[test]
 fn open_sso_waits_for_tunnel_and_opens_target_once() {
-    let (handle, _rx) = TunnelHandle::channel();
+    let (handle, rx) = TunnelHandle::channel();
     let opened_urls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let urls_ref = opened_urls.clone();
     let calls = Arc::new(AtomicUsize::new(0));
@@ -184,7 +197,11 @@ fn open_sso_waits_for_tunnel_and_opens_target_once() {
         })
     });
 
-    thread::sleep(Duration::from_millis(30));
+    let command = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("open-sso did not issue Connect within 5s");
+    assert!(matches!(command, SessionCommand::Connect { .. }));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
     broker.ingest_event(&SessionEvent::TunnelActive {
         generation: GenerationId(1),
         notice: EngineActiveNotice {
@@ -247,33 +264,30 @@ fn open_sso_waits_for_tunnel_and_opens_target_once() {
 
 #[test]
 fn unix_socket_roundtrip_and_permissions() {
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-    let dir = std::env::temp_dir().join(format!("szu-sl-sock-{nanos}"));
+    let dir = common::test_dir();
     let sock = dir.join("control.sock");
 
     let (handle, _cmd_rx) = TunnelHandle::channel();
     let (evt_tx, evt_rx) = async_util::unbounded::<SessionEvent>();
-    let _ui_rx = spawn_control_daemon_at(handle, evt_rx, sock.clone());
+    let ui_rx = spawn_control_daemon_at(handle, evt_rx, sock.clone());
 
-    for _ in 0..30 {
-        if sock.exists() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
     assert!(sock.exists());
     let mode = fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
 
-    let _ = evt_tx.try_send(SessionEvent::TunnelActive {
+    let active = SessionEvent::TunnelActive {
         generation: GenerationId(1),
         notice: EngineActiveNotice {
             interface: "utun5".to_string(),
             virtual_ipv4: "1.1.105.88".to_string(),
             dns_server: "192.168.247.6".to_string(),
         },
-    });
-    thread::sleep(Duration::from_millis(20));
+    };
+    evt_tx.try_send(active.clone()).unwrap();
+    let forwarded = ui_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("control daemon did not forward TunnelActive to the UI within 5s");
+    assert_eq!(forwarded, active);
 
     let resp = send_socket_request(&sock, &ControlCommand::Status).unwrap();
     assert!(resp.ok);
@@ -282,13 +296,12 @@ fn unix_socket_roundtrip_and_permissions() {
     let roundtrip = ControlResponse::from_json_line(&resp.to_json()).unwrap();
     assert_eq!(roundtrip, resp);
 
-    let _ = fs::remove_dir_all(&dir);
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn gui_instance_lock_blocks_second_holder_until_drop() {
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-    let dir = std::env::temp_dir().join(format!("szu-sl-lock-{nanos}"));
+    let dir = common::test_dir();
     let lock_path = dir.join("gui.lock");
 
     let first = try_acquire_gui_instance_lock_at(&lock_path)
@@ -308,13 +321,12 @@ fn gui_instance_lock_blocks_second_holder_until_drop() {
     assert!(third.is_some(), "lock must be re-acquirable after first guard drops");
     drop(third);
 
-    let _ = fs::remove_dir_all(&dir);
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn gui_binary_exits_cleanly_when_instance_lock_is_held() {
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-    let dir = std::env::temp_dir().join(format!("szu-sl-bin-lock-{nanos}"));
+    let dir = common::test_dir();
     let lock_path = dir.join("gui.lock");
     let sock_path = dir.join("control.sock");
 
@@ -331,20 +343,19 @@ fn gui_binary_exits_cleanly_when_instance_lock_is_held() {
         .spawn()
         .expect("spawn szu-securelink GUI binary");
 
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let status = loop {
-        if let Some(st) = child.try_wait().expect("poll child status") {
-            break st;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("second GUI process hung instead of exiting cleanly while lock was held");
-        }
-        thread::sleep(Duration::from_millis(20));
-    };
-
-    assert!(status.success(), "expected exit status 0, got {status}");
+    let exit = child.wait_timeout(Duration::from_secs(5));
+    if !matches!(exit, Ok(Some(_))) {
+        child.kill().expect("kill second GUI process");
+        child
+            .wait_timeout(Duration::from_secs(1))
+            .expect("reap second GUI process")
+            .expect("second GUI process did not exit after kill");
+    }
     drop(guard);
-    let _ = fs::remove_dir_all(&dir);
+    fs::remove_dir_all(dir).unwrap();
+
+    let status = exit
+        .expect("wait for GUI process")
+        .expect("second GUI process did not exit within 5s while lock was held");
+    assert!(status.success(), "expected exit status 0, got {status}");
 }

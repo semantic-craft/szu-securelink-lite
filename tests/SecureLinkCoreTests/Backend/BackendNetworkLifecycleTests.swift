@@ -11,17 +11,6 @@ private final class ControlledBackendProtocol: URLProtocol, @unchecked Sendable 
         func add(_ bytes: Int) -> Bool { lock.lock(); defer { lock.unlock() }; let first = delivered == 0; delivered += bytes; return first }
         func count() -> Int { lock.lock(); defer { lock.unlock() }; return delivered }
     }
-    private let timerLock = NSLock()
-    private var timer: DispatchSourceTimer?
-    private var stopped = false
-    private func stopTimer() {
-        timerLock.lock()
-        stopped = true
-        let timer = self.timer
-        self.timer = nil
-        timerLock.unlock()
-        timer?.cancel()
-    }
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
@@ -32,29 +21,15 @@ private final class ControlledBackendProtocol: URLProtocol, @unchecked Sendable 
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         let oversized = request.value(forHTTPHeaderField: "Fixture") == "oversized"
         let chunk = Data(repeating: 65, count: oversized ? 256 * 1024 : 16)
-        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue(label: "backend-controlled-stream"))
-        timer.schedule(deadline: .now(), repeating: .milliseconds(10))
-        let deadline = DispatchTime.now() + .seconds(3)
-        timer.setEventHandler { [weak self] in
-            guard let self else { return }
-            guard DispatchTime.now() < deadline else {
-                self.stopTimer()
-                self.client?.urlProtocol(self, didFailWithError: URLError(.timedOut))
-                return
-            }
+        // Leave the response open. Only the consumer can stop this stream.
+        let chunks = oversized ? BackendDiscovery.maximumResponse / chunk.count + 1 : 1
+        for _ in 0..<chunks {
             let first = state.add(chunk.count)
-            self.client?.urlProtocol(self, didLoad: chunk)
+            client?.urlProtocol(self, didLoad: chunk)
             if first { state.started.fulfill() }
         }
-        timerLock.lock()
-        self.timer = timer
-        let alreadyStopped = stopped
-        timer.resume()
-        timerLock.unlock()
-        if alreadyStopped { stopTimer() }
     }
     override func stopLoading() {
-        stopTimer()
         (URLProtocol.property(forKey: "fixtureState", in: request) as? State)?.stopped.fulfill()
     }
 }

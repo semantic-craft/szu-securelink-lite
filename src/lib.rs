@@ -6,22 +6,20 @@
 
 #![forbid(unsafe_code)]
 
+mod desktop;
+mod network;
+mod session;
+mod updates;
+
+pub use desktop::{gpui_window, gpui_workbench, host_api, tray_bridge, version_page};
+pub use network::{confusion, ctrl, dns, ip_math, shaper};
+pub use updates::sparkle;
+
 pub mod agent_control;
 pub mod async_util;
 pub mod campus_diag;
-pub mod confusion;
-pub mod ctrl;
-pub mod dns;
-pub mod gpui_window;
-pub mod gpui_workbench;
-pub mod host_api;
-pub mod ip_math;
 pub mod mcp_server;
-pub mod shaper;
 pub mod shortcuts;
-pub mod sparkle;
-pub mod tray_bridge;
 pub mod tunnel_actor;
-pub mod version_page;
 #[cfg(test)]
 mod tests;
