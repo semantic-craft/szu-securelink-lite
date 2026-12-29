@@ -139,7 +139,9 @@ fn concurrent_ensure_coalesces_into_single_actor_connect() {
     let t1 = ensure();
     let t2 = ensure();
 
-    let first = rx.recv_blocking().unwrap();
+    let first = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("concurrent ensure did not issue Connect within 5s");
     assert!(matches!(first, SessionCommand::Connect { .. }));
     broker.ingest_event(&SessionEvent::ConnectingPhase {
         generation: GenerationId(1),
@@ -194,7 +196,10 @@ fn open_sso_waits_for_tunnel_and_opens_target_once() {
         })
     });
 
-    assert!(matches!(rx.recv_blocking(), Ok(SessionCommand::Connect { .. })));
+    let command = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("open-sso did not issue Connect within 5s");
+    assert!(matches!(command, SessionCommand::Connect { .. }));
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     broker.ingest_event(&SessionEvent::TunnelActive {
         generation: GenerationId(1),
@@ -278,7 +283,10 @@ fn unix_socket_roundtrip_and_permissions() {
         },
     };
     evt_tx.try_send(active.clone()).unwrap();
-    assert_eq!(ui_rx.recv_blocking().unwrap(), active);
+    let forwarded = ui_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("control daemon did not forward TunnelActive to the UI within 5s");
+    assert_eq!(forwarded, active);
 
     let resp = send_socket_request(&sock, &ControlCommand::Status).unwrap();
     assert!(resp.ok);
