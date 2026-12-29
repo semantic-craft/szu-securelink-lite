@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import XCTest
 @testable import SecureLinkTransport
@@ -38,12 +39,36 @@ final class OpenVPNEvaluationTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(start), 3)
     }
     func testCancellationReapsTheOwnedProcess() async throws {
-        let executable = try helper("time.sleep(30)\n")
+        let executable = try helper("""
+            import os, signal
+            with open(__file__ + ".pid", "a") as ready:
+                ready.write(str(os.getpid()))
+            signal.pause()
+            """)
+        let pidFile = executable.appendingPathExtension("pid")
+        try Data().write(to: pidFile)
+        let file = try FileHandle(forReadingFrom: pidFile)
+        let ready = XCTestExpectation(description: "evaluator read stdin and wrote its PID")
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: file.fileDescriptor, eventMask: .extend, queue: .global()
+        )
+        source.setEventHandler { ready.fulfill() }
+        source.setCancelHandler { try? file.close() }
+        source.activate()
+        defer { source.cancel() }
+
         let task = Task { try await OpenVPNEvaluation.run(input: Data("fixture".utf8), executable: executable) }
-        try await Task.sleep(for: .milliseconds(100))
+        defer { task.cancel() }
+        await fulfillment(of: [ready], timeout: 5)
+        let pid = try XCTUnwrap(pid_t(String(contentsOf: pidFile, encoding: .utf8)))
+        XCTAssertEqual(kill(pid, 0), 0)
         task.cancel()
         do { _ = try await task.value; XCTFail("Expected cancellation") }
         catch is CancellationError { }
+        let result = kill(pid, 0)
+        let error = errno
+        XCTAssertEqual(result, -1)
+        XCTAssertEqual(error, ESRCH)
     }
     func testOversizedOutputIsRejectedAndReaped() async throws {
         let executable = try helper("sys.stdout.write('X' * 200000)\ntime.sleep(30)\n")

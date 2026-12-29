@@ -7,37 +7,18 @@
 
 use crate::shortcuts::{CampusShortcut, ShortcutCategory, default_shortcuts, extract_hosts, valid_url};
 use crate::sparkle::{SparkleAppcastItem, SparkleConfig, SparkleUpdateState, is_newer_version};
-use crate::tray_bridge::{AppPreferences, ShellPresence, set_launch_at_login};
-use crate::version_page::{UpdateCheckResult, VersionPageState, format_update_status_line};
+pub use super::preferences::{UiLocale, UiScheme};
+use super::preferences::{AppPreferences, ShellPresence, set_launch_at_login};
+use super::version_state::{VersionPageState, format_update_status_line};
+use crate::session::UpdateCheckResult;
+pub use crate::updates::github::APP_VERSION;
 
 /// Official Chinese display name for the SZU SecureLink desktop client.
 pub const APP_CHINESE_NAME: &str = "荔连";
 /// Subtle attribution text displayed on the About page and near the Check for Updates control.
 pub const ABOUT_ATTRIBUTION_TEXT: &str = "深圳大学法律人工智能实训实验室";
-/// Application version string displayed in the About page and update check.
-pub const APP_VERSION: &str = "0.2.4";
 /// Default 4 user-pinned campus services in the macOS menu bar popover.
 pub const DEFAULT_MENU_BAR_PIN_IDS: [&str; 4] = ["szu-reimburse-system", "szu-finance-sso", "szu-cnki-sso", "szu-ehall"];
-
-/// Supported UI copy locales (`zh-CN` primary, `en-US` secondary).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UiLocale {
-    /// Simplified Chinese (`zh-CN`).
-    ZhCn,
-    /// English (`en-US`).
-    EnUs,
-}
-
-/// Competing UI layout & traditional Chinese single-accent schemes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UiScheme {
-    /// Scheme A: SZU Crimson (`#8C2232`) split workbench with left status rail & 2x2 hero grid.
-    CrimsonSplit,
-    /// Scheme B: Bamboo Academy (`#2B5F4E`) single-column beginner launcher.
-    BambooColumn,
-    /// Scheme C: Pine Indigo (`#2E4B6C`) menu-bar-first micro-popover & compact window.
-    IndigoTrayFirst,
-}
 
 /// Template-image geometry state for the 18x18 pt macOS status bar icon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

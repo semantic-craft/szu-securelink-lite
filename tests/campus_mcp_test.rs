@@ -1,13 +1,16 @@
 #![forbid(unsafe_code)]
 
+mod common;
+
 use serde_json::{Value, json};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 fn run_mcp(input: &[u8], socket: &Path) -> Vec<u8> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_szu-securelink"))
@@ -87,29 +90,13 @@ fn mcp_stdio_negotiates_and_replies_in_the_requests_framing() {
 
 #[test]
 fn mcp_open_sso_sends_no_open_by_default_over_control_socket() {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("szu-sl-mcp-{nanos}"));
-    fs::create_dir(&dir).unwrap();
+    let dir = common::test_dir();
     let socket = dir.join("control.sock");
     let listener = UnixListener::bind(&socket).unwrap();
-    listener.set_nonblocking(true).unwrap();
+    let (accepted, connection) = mpsc::channel();
     let fixture = thread::spawn(move || {
-        let start = Instant::now();
-        let mut stream = loop {
-            match listener.accept() {
-                Ok((stream, _)) => break stream,
-                Err(error)
-                    if error.kind() == std::io::ErrorKind::WouldBlock
-                        && start.elapsed() < Duration::from_secs(5) =>
-                {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Err(error) => panic!("fixture accept failed: {error}"),
-            }
-        };
+        let (mut stream, _) = listener.accept().expect("fixture accept failed");
+        accepted.send(()).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
@@ -131,7 +118,9 @@ fn mcp_open_sso_sends_no_open_by_default_over_control_socket() {
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": "campus_open_sso", "arguments": {"shortcut_id": "lwxt", "timeout_secs": 5}},
     });
-    let stdout = run_mcp(format!("{input}\n").as_bytes(), &socket);
+    let client = thread::spawn(move || run_mcp(format!("{input}\n").as_bytes(), &socket));
+    connection.recv_timeout(Duration::from_secs(5)).expect("MCP did not connect");
+    let stdout = client.join().unwrap();
     let command = fixture.join();
     fs::remove_dir_all(dir).unwrap();
     assert_eq!(

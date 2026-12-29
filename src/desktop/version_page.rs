@@ -1,196 +1,25 @@
-//! Version & GitHub Releases update-check domain logic and Settings Version page snapshot (`#![forbid(unsafe_code)]`).
+//! Settings version page snapshot and public update API.
 
-#![forbid(unsafe_code)]
-
-use crate::async_util::Sender;
-use crate::gpui_workbench::{APP_VERSION, WorkbenchViewModel};
-use crate::shortcuts::valid_url;
-use crate::sparkle::{MAX_PACKAGE_BYTES, SparkleUpdateState, format_package_size_mb, is_newer_version, parse_semver};
-use crate::tunnel_actor::SessionEvent;
+use super::gpui_workbench::WorkbenchViewModel;
+use super::version_state::newer_remote;
+pub use super::version_state::{SettingsTab, VersionPageState, format_update_status_line};
+pub use crate::session::{RemoteReleaseInfo, UpdateCheckResult};
+use crate::sparkle::{SparkleUpdateState, format_package_size_mb};
+use crate::updates::github::APP_VERSION;
+pub use crate::updates::github::{
+    ALLOWED_GITHUB_URL_PREFIX, GITHUB_LATEST_API_URL, GITHUB_RELEASES_PAGE_URL,
+    parse_github_latest_release, spawn_github_update_check,
+};
 use serde_json::{Value, json};
-use std::process::Command;
-use std::thread;
 
 /// GitHub repository slug (`owner/repo`) hosting public releases.
 pub const GITHUB_REPO_SLUG: &str = "semantic-craft/szu-securelink-lite";
-/// Public GitHub Releases page URL opened in the user's browser.
-pub const GITHUB_RELEASES_PAGE_URL: &str = "https://github.com/semantic-craft/szu-securelink-lite/releases";
-/// GitHub REST API endpoint for the latest published release.
-pub const GITHUB_LATEST_API_URL: &str = "https://api.github.com/repos/semantic-craft/szu-securelink-lite/releases/latest";
-/// Strict URL prefix enforced on parsed GitHub release and asset download URLs.
-pub const ALLOWED_GITHUB_URL_PREFIX: &str = "https://github.com/semantic-craft/szu-securelink-lite/";
 /// Monotonic bundle build number displayed alongside [`APP_VERSION`].
 pub const APP_BUILD_NUMBER: &str = "5";
 /// Supported target architecture label shown on the Version & Updates page.
 pub const APP_ARCH_LABEL: &str = "macOS arm64 (Apple Silicon)";
 /// Short Apple Developer ID signing team label shown on the Version & Updates page.
 pub const SIGNING_IDENTITY_SHORT: &str = "Apple Developer ID";
-
-/// Active sub-tab inside the Settings view (`General` vs `Version & Updates`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SettingsTab {
-    #[default]
-    General,
-    Version,
-}
-
-impl SettingsTab {
-    /// Serializes [`SettingsTab`] into its stable JSON contract token.
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self { Self::General => "general", Self::Version => "version" }
-    }
-
-    /// Parses a JSON or UI token into [`SettingsTab`], defaulting to [`SettingsTab::General`].
-    #[must_use]
-    pub fn from_token(raw: &str) -> Self {
-        if raw.trim().eq_ignore_ascii_case("version") { Self::Version } else { Self::General }
-    }
-}
-
-/// Validated metadata for a published release fetched from GitHub Releases.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RemoteReleaseInfo {
-    pub version: String,
-    pub tag_name: String,
-    pub title: String,
-    pub published_date: String,
-    pub html_url: String,
-    pub download_url: String,
-    pub asset_size_bytes: Option<u64>,
-    pub notes: String,
-}
-
-/// Outcome of a GitHub Releases latest-version check.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum UpdateCheckResult {
-    UpToDate { version: String, checked_at_hm: String, remote: Option<RemoteReleaseInfo> },
-    UpdateAvailable { checked_at_hm: String, remote: RemoteReleaseInfo },
-    Failed { checked_at_hm: String, reason_zh: String, reason_en: String },
-}
-
-/// State persisted in [`WorkbenchViewModel`] for the `Settings -> Version & Updates` page.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct VersionPageState {
-    pub tab: SettingsTab,
-    pub last_checked_hm: Option<String>,
-    pub latest_remote: Option<RemoteReleaseInfo>,
-    pub last_error_zh: Option<String>,
-    pub last_error_en: Option<String>,
-}
-
-impl VersionPageState {
-    /// Returns the validated package download URL when a newer release exists, else [`GITHUB_RELEASES_PAGE_URL`].
-    #[must_use]
-    pub fn download_url_or_releases(&self) -> &str {
-        self.latest_remote.as_ref().filter(|r| is_newer_version(APP_VERSION, &r.version)).map_or(GITHUB_RELEASES_PAGE_URL, |r| r.download_url.as_str())
-    }
-}
-
-fn fail(checked_at_hm: &str, zh: &str, en: &str) -> UpdateCheckResult {
-    UpdateCheckResult::Failed { checked_at_hm: checked_at_hm.to_string(), reason_zh: zh.to_string(), reason_en: en.to_string() }
-}
-
-/// Parses and validates a GitHub `/releases/latest` JSON payload against `current_version`.
-#[must_use]
-pub fn parse_github_latest_release(raw_json: &[u8], current_version: &str, checked_at_hm: &str) -> UpdateCheckResult {
-    let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(raw_json) else {
-        return fail(checked_at_hm, "更新响应格式无效，无法解析版本信息", "Invalid release response JSON");
-    };
-    if obj.get("draft").and_then(Value::as_bool) == Some(true) || obj.get("prerelease").and_then(Value::as_bool) == Some(true) {
-        return UpdateCheckResult::UpToDate { version: current_version.to_string(), checked_at_hm: checked_at_hm.to_string(), remote: None };
-    }
-    let Some(tag_name) = obj.get("tag_name").and_then(Value::as_str).map(str::trim) else {
-        return fail(checked_at_hm, "发布元数据缺少有效版本号标签", "Release metadata missing tag_name");
-    };
-    let version = tag_name.strip_prefix('v').unwrap_or(tag_name);
-    if !version.bytes().all(|b| b.is_ascii_digit() || b == b'.') || parse_semver(version).is_none() {
-        return fail(checked_at_hm, "远端版本号格式不受支持", "Unsupported remote semantic version");
-    }
-    let Some(html_url) = obj.get("html_url").and_then(Value::as_str).map(str::trim).filter(|u| u.starts_with(ALLOWED_GITHUB_URL_PREFIX) && valid_url(u)) else {
-        return fail(checked_at_hm, "发布页链接未通过安全来源校验", "Release URL failed origin check");
-    };
-    let (mut download_url, mut asset_size_bytes) = (html_url.to_string(), None);
-    if let Some(assets) = obj.get("assets").and_then(Value::as_array) {
-        for asset in assets {
-            let name = asset.get("name").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
-            let Some(dl) = asset.get("browser_download_url").and_then(Value::as_str).map(str::trim) else { continue };
-            let dl_lower = dl.to_ascii_lowercase();
-            let is_pkg = name.ends_with(".zip") || name.ends_with(".dmg") || dl_lower.ends_with(".zip") || dl_lower.ends_with(".dmg");
-            if is_pkg && dl.starts_with(ALLOWED_GITHUB_URL_PREFIX) && valid_url(dl) {
-                download_url = dl.to_string();
-                asset_size_bytes = asset.get("size").and_then(Value::as_u64).filter(|&s| (1..=MAX_PACKAGE_BYTES).contains(&s));
-                break;
-            }
-        }
-    }
-    let title = obj.get("name").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).unwrap_or(tag_name).chars().take(120).collect();
-    let published_date: String = obj.get("published_at").and_then(Value::as_str).map(|s| s.trim().chars().take(10).collect()).unwrap_or_default();
-    let notes: String = obj.get("body").and_then(Value::as_str).unwrap_or("").replace('\r', "").trim().chars().take(1600).collect();
-    let remote = RemoteReleaseInfo {
-        version: version.to_string(), tag_name: tag_name.to_string(), title, published_date,
-        html_url: html_url.to_string(), download_url, asset_size_bytes, notes,
-    };
-    if is_newer_version(current_version, &remote.version) {
-        UpdateCheckResult::UpdateAvailable { checked_at_hm: checked_at_hm.to_string(), remote }
-    } else {
-        UpdateCheckResult::UpToDate { version: current_version.to_string(), checked_at_hm: checked_at_hm.to_string(), remote: Some(remote) }
-    }
-}
-
-fn current_hm() -> String {
-    Command::new("/bin/date").arg("+%H:%M").output().ok().filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_else(|| "--:--".to_string())
-}
-
-/// Spawns a background thread querying GitHub Releases via `/usr/bin/curl` and posts [`SessionEvent::UpdateCheckFinished`].
-pub fn spawn_github_update_check(evt_tx: Sender<SessionEvent>) {
-    thread::spawn(move || {
-        let ua = format!("User-Agent: szu-securelink/{APP_VERSION}");
-        let output = Command::new("/usr/bin/curl")
-            .args(["-fsSL", "--max-time", "8", "--max-filesize", "262144", "-H", "Accept: application/vnd.github+json", "-H", &ua, GITHUB_LATEST_API_URL])
-            .output();
-        let checked_at = current_hm();
-        let result = match output {
-            Ok(out) if out.status.success() => parse_github_latest_release(&out.stdout, APP_VERSION, &checked_at),
-            Ok(out) => match out.status.code() {
-                Some(6 | 7 | 28) => fail(&checked_at, "网络不可达或连接 GitHub 超时，请稍后重试", "Network unreachable or GitHub request timed out"),
-                Some(22) => fail(&checked_at, "GitHub Releases 返回 HTTP 错误或触发频率限制", "GitHub Releases returned an HTTP error or rate limit"),
-                Some(code) => fail(&checked_at, &format!("检查更新失败（curl 退出码 {code}）"), &format!("Update check failed (curl exit {code})")),
-                None => fail(&checked_at, "检查更新请求被中断", "Update check request terminated"),
-            },
-            Err(_) => fail(&checked_at, "无法启动系统 curl 检查更新", "Failed to invoke system curl for update check"),
-        };
-        let _ = evt_tx.try_send(SessionEvent::UpdateCheckFinished(result));
-    });
-}
-
-fn newer_remote(vp: &VersionPageState) -> Option<&RemoteReleaseInfo> {
-    vp.latest_remote.as_ref().filter(|r| is_newer_version(APP_VERSION, &r.version))
-}
-
-/// Formats the single-line summary string displayed in General Settings and `vm.update_status`.
-#[must_use]
-pub fn format_update_status_line(sparkle_state: &SparkleUpdateState, vp: &VersionPageState, en: bool) -> String {
-    if matches!(sparkle_state, SparkleUpdateState::Checking) {
-        return if en { "Checking GitHub Releases…" } else { "正在检查 GitHub Releases 更新…" }.to_string();
-    }
-    if let SparkleUpdateState::UpdateAvailable(item) = sparkle_state {
-        let sz = format_package_size_mb(item.length_bytes).map(|s| format!(" ({s})")).unwrap_or_default();
-        return if en { format!("Update available: v{}{sz}", item.version) } else { format!("发现新版本 v{}{sz}", item.version) };
-    }
-    if let Some(remote) = newer_remote(vp) {
-        let sz = remote.asset_size_bytes.and_then(format_package_size_mb).map(|s| format!(" ({s})")).unwrap_or_default();
-        return if en { format!("Update available: v{}{sz}", remote.version) } else { format!("发现新版本 v{}{sz}", remote.version) };
-    }
-    if let (Some(rz), Some(re)) = (&vp.last_error_zh, &vp.last_error_en) {
-        return if en { re } else { rz }.clone();
-    }
-    if let SparkleUpdateState::Failed { reason } = sparkle_state {
-        return reason.clone();
-    }
-    if en { format!("Up to date (v{APP_VERSION})") } else { format!("当前已是最新版本（v{APP_VERSION}）") }
-}
 
 fn builtin_changelog(en: bool) -> Vec<Value> {
     let entries = [

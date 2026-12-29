@@ -122,8 +122,7 @@ final class BackendHandshakePreparationTests: XCTestCase {
         }
     }
     func testActualSourceHelperOnlyValidatesPreparedSyntheticInput() async throws {
-        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        let executable = root.appendingPathComponent("out/openvpn3/build/szu-openvpn3-handshake")
+        let executable = TestPaths.handshakeHelper
         guard FileManager.default.isExecutableFile(atPath: executable.path) else { throw XCTSkip("Source helper not built") }
         let receipt = try await OpenVPNHandshake.perform(prepare(configuration()), executable: executable)
         XCTAssertEqual(receipt.reason, "input-validated")

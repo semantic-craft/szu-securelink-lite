@@ -4,7 +4,7 @@
 
 use crate::ip_math::{parse_ipv4, rejected_for_assignment};
 use crate::shortcuts::valid_url;
-use crate::tray_bridge::TrayAction;
+pub use crate::session::{EngineActiveNotice, GenerationId, SessionEvent};
 use crate::async_util::{self, Receiver, Sender};
 use std::env;
 use std::io::{BufRead, BufReader, Write};
@@ -12,21 +12,6 @@ use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::thread;
 use std::time::Duration;
-
-/// Monotonic session generation token used to discard stale tunnel events.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct GenerationId(pub u64);
-
-/// Parsed tunnel activation notice emitted by `executor-engine` or live `utun` probe.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EngineActiveNotice {
-    /// Active macOS `utun` interface name (e.g. `"utun4"`).
-    pub interface: String,
-    /// Assigned virtual IPv4 address inside the campus tunnel.
-    pub virtual_ipv4: String,
-    /// In-tunnel campus DNS server IPv4 address.
-    pub dns_server: String,
-}
 
 /// Commands accepted by [`TunnelActor`] from the GPUI main window, URL handler, or watchdog.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,21 +34,6 @@ pub enum SessionCommand {
     CheckForUpdates,
     /// Stops the actor loop and terminates any active child process.
     Shutdown,
-}
-
-/// Events emitted by [`TunnelActor`] back to the GPUI window entity.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SessionEvent {
-    /// Tunnel negotiation or self-repair is in progress for `generation`.
-    ConnectingPhase { generation: GenerationId, phase: String },
-    /// Tunnel `utun` interface became active for `generation`.
-    TunnelActive { generation: GenerationId, notice: EngineActiveNotice },
-    /// Tunnel session ended or was disconnected for `generation`.
-    Disconnected { generation: GenerationId, reason: String },
-    /// Background GitHub Releases update check completed.
-    UpdateCheckFinished(crate::version_page::UpdateCheckResult),
-    /// User interacted with the top-right macOS Menu Bar status item.
-    TrayAction(TrayAction),
 }
 
 /// Sibling executable paths inside `SZU SecureLink.app/Contents/MacOS`.
@@ -242,7 +212,7 @@ impl TunnelActor {
             while let Ok(cmd) = cmd_rx.recv_blocking() {
                 match cmd {
                     SessionCommand::OpenBrowserUrl(url) => open_url_reaped(&url),
-                    SessionCommand::CheckForUpdates => crate::version_page::spawn_github_update_check(evt_tx.clone()),
+                    SessionCommand::CheckForUpdates => crate::updates::github::spawn_github_update_check(evt_tx.clone()),
                     SessionCommand::ToggleConnect => {
                         let child_alive = active_child.as_mut().is_some_and(|c| c.try_wait().ok().flatten().is_none());
                         if !matches!(state, ActorTunnelState::Disconnected) && (child_alive || probe_live_campus_utun().is_some()) {

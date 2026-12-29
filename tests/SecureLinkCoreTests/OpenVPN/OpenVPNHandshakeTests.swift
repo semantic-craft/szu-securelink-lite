@@ -4,8 +4,7 @@ import XCTest
 
 final class OpenVPNHandshakeTests: XCTestCase {
     func testRealHelperValidatesPrivateInputWithoutNetwork() async throws {
-        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        let executable = root.appendingPathComponent("out/openvpn3/build/szu-openvpn3-handshake")
+        let executable = TestPaths.handshakeHelper
         guard FileManager.default.isExecutableFile(atPath: executable.path) else { throw XCTSkip("Optional source helper not built") }
         let input = try OpenVPNHandshakeInput(configuration: "client\ndev tun\nremote 192.0.2.1 1194 udp\nauth-user-pass\n",
                                              username: "SECRET-USER", password: "SECRET-PASSWORD", peerInfo: ["UV_CODE": "SECRET-TOKEN"])
@@ -32,8 +31,7 @@ final class OpenVPNHandshakeTests: XCTestCase {
         XCTAssertThrowsError(try OpenVPNHandshake.receipt(JSONSerialization.data(withJSONObject: object), status: 0, allowNetwork: false))
     }
     func testConfusionInputKeepsProbeOnlyFeaturesExplicit() async throws {
-        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        let executable = root.appendingPathComponent("out/openvpn3/build/szu-openvpn3-handshake")
+        let executable = TestPaths.handshakeHelper
         guard FileManager.default.isExecutableFile(atPath: executable.path) else { throw XCTSkip("Optional source helper not built") }
         let input = try OpenVPNHandshakeInput(configuration: "client\ndev tun\nremote 192.0.2.1 1194 tcp\nauth-user-pass\n",
             username: "SECRET-USER", password: "-", peerInfo: ["UV_CODE": "SECRET-TOKEN"], vendorConfusion: true,
