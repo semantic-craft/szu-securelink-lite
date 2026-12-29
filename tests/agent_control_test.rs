@@ -6,7 +6,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier, Mutex, mpsc};
+use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use std::time::Duration;
 use szu_securelink_rs::async_util;
@@ -18,6 +18,7 @@ use szu_securelink_rs::agent_control::{
 use szu_securelink_rs::tunnel_actor::{
     EngineActiveNotice, GenerationId, SessionCommand, SessionEvent, TunnelHandle,
 };
+use wait_timeout::ChildExt;
 
 fn vec_args(items: &[&str]) -> Vec<String> {
     items.iter().map(|s| (*s).to_string()).collect()
@@ -337,28 +338,24 @@ fn gui_binary_exits_cleanly_when_instance_lock_is_held() {
         .env("SZU_SECURELINK_INSTANCE_LOCK", &lock_path)
         .env("SZU_SECURELINK_CONTROL_SOCKET", &sock_path)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn szu-securelink GUI binary");
 
-    // EOF signals exit. Keep a bounded failure path if the GUI starts instead.
-    let mut stdout = child.stdout.take().unwrap();
-    let (done, eof) = mpsc::channel();
-    let reader = thread::spawn(move || {
-        let result = std::io::copy(&mut stdout, &mut std::io::sink());
-        let _ = done.send(result);
-    });
-    let Ok(drained) = eof.recv_timeout(Duration::from_secs(5)) else {
-        let _ = child.kill();
-        let _ = child.wait();
-        panic!("second GUI process hung instead of exiting cleanly while lock was held");
-    };
-    reader.join().unwrap();
-    drained.unwrap();
-    let status = child.wait().expect("wait for GUI process");
-
-    assert!(status.success(), "expected exit status 0, got {status}");
+    let exit = child.wait_timeout(Duration::from_secs(5));
+    if !matches!(exit, Ok(Some(_))) {
+        child.kill().expect("kill second GUI process");
+        child
+            .wait_timeout(Duration::from_secs(1))
+            .expect("reap second GUI process")
+            .expect("second GUI process did not exit after kill");
+    }
     drop(guard);
     fs::remove_dir_all(dir).unwrap();
+
+    let status = exit
+        .expect("wait for GUI process")
+        .expect("second GUI process did not exit within 5s while lock was held");
+    assert!(status.success(), "expected exit status 0, got {status}");
 }
