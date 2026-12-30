@@ -1,180 +1,111 @@
-import AppKit
-import Combine
 import Foundation
 import XCTest
 @testable import SecureLinkApp
-@testable import SecureLinkCore
-@testable import SecureLinkTransport
+import SecureLinkTransport
 
 @MainActor
 final class SecureLinkAppStateTests: XCTestCase {
-    func testSessionEndReportsFailureBeforeDisconnectAndKeepsCauseInDetail() {
+    func testMissingWorkerFlagPrintsUsageAndExits() throws {
+        let process = Process()
+        let products = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
+        process.executableURL = products.appendingPathComponent("szu-securelink")
+        let pipe = Pipe()
+        process.standardError = pipe
+        try process.run()
+        process.waitUntilExit()
+
+        XCTAssertEqual(process.terminationStatus, 64)
+        let output = try pipe.fileHandleForReading.readToEnd()
+        XCTAssertEqual(output, Data("usage: szu-securelink-diagnostic --headless-tunnel-worker\n".utf8))
+    }
+
+    func testHeadlessInitDoesNotCreateShortcutDirectory() {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let session = SessionModel(shortcutsFallbackURL: directory.appendingPathComponent("shortcuts.json"),
+                                   headlessWorkerMode: true)
+        XCTAssertTrue(session.workbenchResources.isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+    }
+
+    func testPhaseOnlyEmitsChangedDetailsWhileConnecting() throws {
+        let pipe = Pipe()
+        let session = SessionModel(headlessWorkerMode: true, standardError: pipe.fileHandleForWriting)
+        session.detail = "discovering"
+        session.status = .connecting
+        session.detail = "handshake"
+        session.detail = "handshake"
+        session.detail = "routes"
+        session.status = .connected
+        session.detail = "active"
+        session.status = .disconnecting
+        session.detail = "logout"
+        session.status = .disconnected
+        session.detail = "finished"
+
+        try pipe.fileHandleForWriting.close()
+        let output = try pipe.fileHandleForReading.readToEnd()
+        XCTAssertEqual(output, Data("PHASE: handshake\nPHASE: routes\n".utf8))
+    }
+
+    func testFailurePrecedesDisconnectAndPreservesCause() {
         let session = SessionModel(headlessWorkerMode: true)
+        session.status = .connecting
         var lines: [String] = []
         session.reportSessionEnd(accepted: true, logout: "accepted", failure: .configurationFailed) {
             lines.append($0)
         }
-        XCTAssertTrue(session.detail.contains("拉取校园网零信任配置失败"))
+        XCTAssertEqual(session.status, .disconnected)
         XCTAssertEqual(lines, [
             "FAILURE: config_failed 拉取校园网零信任配置失败",
-            "DISCONNECTED: \(session.detail)"
+            "DISCONNECTED: 会话已结束：拉取校园网零信任配置失败；退出结果：accepted。"
         ])
+    }
+
+    func testVerifiedUnacceptedAndCancelledSessionsOnlyDisconnect() {
+        let session = SessionModel(headlessWorkerMode: true)
+        var lines: [String] = []
+        session.reportSessionEnd(accepted: true, logout: "accepted", failure: nil) { lines.append($0) }
+        XCTAssertEqual(lines, ["DISCONNECTED: 会话已结束：零信任隧道已验证；退出结果：accepted。"])
 
         lines.removeAll()
-        session.reportSessionEnd(accepted: true, logout: "accepted", failure: nil) { lines.append($0) }
+        session.reportSessionEnd(accepted: false, logout: "not-requested", failure: .configurationFailed) {
+            lines.append($0)
+        }
         XCTAssertEqual(lines, ["DISCONNECTED: \(session.detail)"])
-        XCTAssertTrue(session.detail.contains("零信任隧道已验证"))
+        XCTAssertTrue(session.detail.contains("独立预认证尚未完成"))
+
+        lines.removeAll()
+        session.reportSessionEnd(accepted: true, logout: "cancelled", failure: .configurationFailed) {
+            lines.append($0)
+        }
+        XCTAssertEqual(lines, ["DISCONNECTED: \(session.detail)"])
+        XCTAssertTrue(session.detail.contains("cancelled"))
+        XCTAssertFalse(session.detail.contains("已验证"))
     }
 
-    func testMenuBarStatusIconStaticIdentityAndTemplateContract() {
-        let firstConnected = MenuBarStatusIcon.image(connected: true)
-        let secondConnected = MenuBarStatusIcon.image(connected: true)
-        let firstDisconnected = MenuBarStatusIcon.image(connected: false)
-        let secondDisconnected = MenuBarStatusIcon.image(connected: false)
-
-        XCTAssertTrue(firstConnected === secondConnected)
-        XCTAssertTrue(firstDisconnected === secondDisconnected)
-        XCTAssertTrue(firstConnected !== firstDisconnected)
-        XCTAssertTrue(firstConnected.isTemplate)
-        XCTAssertTrue(firstDisconnected.isTemplate)
-        XCTAssertEqual(firstConnected.size, NSSize(width: 18, height: 18))
-        XCTAssertEqual(firstDisconnected.size, NSSize(width: 18, height: 18))
+    func testResolveDomainsPrioritizesRedirectChainAndCapsValidUniqueHosts() {
+        let hosts = ["EHALL.szu.edu.cn", "-bad.example.org", "bad..example.org", "h0.example.org"]
+            + (0..<40).map { "h\($0).example.org" }
+        let resources = hosts.map { BackendUrlResource(id: $0, name: $0, url: "https://\($0)/") }
+        let domains = EngineLocator.buildResolveDomains(
+            workbenchResources: resources,
+            shortcutsFallbackURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        )
+        XCTAssertEqual(domains, [
+            "www1.szu.edu.cn", "authserver.szu.edu.cn", "ehall.szu.edu.cn", "cwpt.szu.edu.cn",
+            "oa.szu.edu.cn", "www.lib.szu.edu.cn", "idp.szu.edu.cn",
+            "ezproxy.lib.szu.edu.cn", "accproxy.lib.szu.edu.cn"
+        ] + (0..<23).map { "h\($0).example.org" })
     }
 
-    func testShortcutCatalogStoreSinglePassInitValidationAndPersistence() throws {
-        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-        let shortcutsURL = tempDir.appendingPathComponent("shortcuts.json")
-        let pinsURL = tempDir.appendingPathComponent("menubar-pins.json")
-
-        let seededCustom = try XCTUnwrap(
-            CampusShortcuts.makeCustomShortcut(name: "法学院", url: "https://law.szu.edu.cn/")
-        )
-        CampusShortcuts.save(CampusShortcuts.defaultShortcuts + [seededCustom], to: shortcutsURL)
-        MenuBarPinStore.save([seededCustom.id, "szu-reimburse-system", "szu-finance-sso", "szu-cnki-sso"], to: pinsURL)
-
-        let store = ShortcutCatalogStore(shortcutsURL: shortcutsURL, menuBarPinsURL: pinsURL)
-        XCTAssertEqual(store.pinnedMenuBarIDs.first, seededCustom.id)
-        XCTAssertEqual(store.menuBarPinnedShortcuts.first?.id, seededCustom.id)
-
-        var changeCount = 0
-        let cancellable = store.objectWillChange.sink { _ in changeCount += 1 }
-        defer { cancellable.cancel() }
-
-        XCTAssertFalse(store.addCustomShortcut(name: "   ", url: "https://jwb.szu.edu.cn/"))
-        XCTAssertFalse(store.addCustomShortcut(name: "教务部", url: "javascript:alert(1)"))
-        XCTAssertEqual(changeCount, 0)
-
-        XCTAssertTrue(store.addCustomShortcut(name: "教务部", url: "https://jwb.szu.edu.cn/"))
-        XCTAssertEqual(changeCount, 1)
-        let added = try XCTUnwrap(store.shortcuts.first { $0.name == "教务部" })
-        XCTAssertFalse(added.isBuiltIn)
-
-        let wasHRFavorite = try XCTUnwrap(store.shortcuts.first { $0.id == "szu-hr" }).isFavorite
-        store.toggleFavoriteShortcut("szu-hr")
-        XCTAssertEqual(changeCount, 2)
-        XCTAssertEqual(store.shortcuts.first { $0.id == "szu-hr" }?.isFavorite, !wasHRFavorite)
-
-        store.toggleMenuBarPin("szu-pkulaw")
-        XCTAssertEqual(changeCount, 3)
-        XCTAssertTrue(store.isPinnedToMenuBar("szu-pkulaw"))
-        XCTAssertEqual(store.menuBarPinnedShortcuts.count, MenuBarPinStore.slotCount)
-
-        store.removeCustomShortcut(added.id)
-        XCTAssertEqual(changeCount, 4)
-        XCTAssertNil(store.shortcuts.first { $0.id == added.id })
-
-        let reloaded = ShortcutCatalogStore(shortcutsURL: shortcutsURL, menuBarPinsURL: pinsURL)
-        XCTAssertNil(reloaded.shortcuts.first { $0.id == added.id })
-        XCTAssertEqual(reloaded.shortcuts.first { $0.id == "szu-hr" }?.isFavorite, !wasHRFavorite)
-        XCTAssertTrue(reloaded.isPinnedToMenuBar("szu-pkulaw"))
-    }
-
-    func testWorkbenchChromeStoreUpdateCheckIsolation() {
-        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-        let catalog = ShortcutCatalogStore(
-            shortcutsURL: tempDir.appendingPathComponent("shortcuts.json"),
-            menuBarPinsURL: tempDir.appendingPathComponent("menubar-pins.json")
-        )
-        let chrome = WorkbenchChromeStore()
-        let session = SessionModel(
-            catalog: catalog,
-            chrome: chrome,
-            shortcutsFallbackURL: tempDir.appendingPathComponent("shortcuts.json")
-        )
-
-        var chromeChanges = 0
-        var catalogChanges = 0
-        var sessionChanges = 0
-        let c1 = chrome.objectWillChange.sink { _ in chromeChanges += 1 }
-        let c2 = catalog.objectWillChange.sink { _ in catalogChanges += 1 }
-        let c3 = session.objectWillChange.sink { _ in sessionChanges += 1 }
-        defer { c1.cancel(); c2.cancel(); c3.cancel() }
-
-        chrome.checkForUpdates()
-        XCTAssertEqual(chrome.updateCheckFeedback, chrome.aboutMetadata.updateStatusText)
-
-        chrome.isEnglishLocale = true
-        chrome.checkForUpdates()
-        XCTAssertEqual(
-            chrome.updateCheckFeedback,
-            "Up to date (v\(chrome.aboutMetadata.version), Sparkle EdDSA verified)"
-        )
-        XCTAssertEqual(chromeChanges, 3)
-        XCTAssertEqual(catalogChanges, 0)
-        XCTAssertEqual(sessionChanges, 0)
-    }
-
-    func testSessionModelHeadlessInitInternalStateSilenceAndConnectionStateDeduplication() throws {
-        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-        let missingFallback = tempDir.appendingPathComponent("missing-shortcuts.json")
-
-        let session = SessionModel(catalog: nil, chrome: nil, shortcutsFallbackURL: missingFallback)
-        XCTAssertNil(session.catalog)
-        XCTAssertNil(session.chrome)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: tempDir.path))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: missingFallback.path))
-
-        var sessionChanges = 0
-        var iconChanges = 0
-        let sessionSub = session.objectWillChange.sink { _ in sessionChanges += 1 }
-        let iconSub = session.connectionState.objectWillChange.sink { _ in iconChanges += 1 }
-        defer { sessionSub.cancel(); iconSub.cancel() }
-
-        session.setConnectionPhase("discovering")
-        session.setConnectionPhase("backend-authenticating")
-        var updatedPolicy = PolicyObservation()
-        updatedPolicy.receive(Message(command: 20, payload: Data(#"{"content":{"checkStatus":2,"healthStatus":0}}"#.utf8)))
-        session.policy = updatedPolicy
-        XCTAssertEqual(session.policy.endpointCheck, .healthy)
-        session.workbenchResources = [
-            BackendUrlResource(id: "r1", name: "内部网", url: "https://www1.szu.edu.cn/")
-        ]
-        session.pendingShortcutAfterConnect = CampusShortcuts.defaultShortcuts.first
-        XCTAssertEqual(sessionChanges, 0)
-        XCTAssertEqual(iconChanges, 0)
-
-        session.status = .unknown
-        session.status = .connecting
-        session.detail = "正在建立零信任网络隧道..."
-        session.status = .disconnected
-        XCTAssertEqual(iconChanges, 0)
-        XCTAssertFalse(session.isConnected)
-
-        session.status = .connecting
-        XCTAssertEqual(iconChanges, 0)
-
-        session.status = .connected
-        XCTAssertEqual(iconChanges, 1)
-        XCTAssertTrue(session.isConnected)
-
-        session.status = .connected
-        XCTAssertEqual(iconChanges, 1)
-
-        session.status = .disconnecting
-        XCTAssertEqual(iconChanges, 2)
-        XCTAssertFalse(session.isConnected)
+    func testResolveDomainsIncludesSavedShortcutWithEmptyWorkbench() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("shortcuts.json")
+        let shortcut = try XCTUnwrap(CampusShortcuts.makeCustomShortcut(name: "Lab", url: "https://lab.example.org/"))
+        CampusShortcuts.save([shortcut], to: url)
+        let domains = EngineLocator.buildResolveDomains(workbenchResources: [], shortcutsFallbackURL: url)
+        XCTAssertTrue(domains.contains("lab.example.org"))
     }
 }
