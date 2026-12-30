@@ -3,26 +3,6 @@
 #import <Cocoa/Cocoa.h>
 #include "SettingsLayout.h"
 
-static inline NSBox *SLMakeVersionPill(NSString *text, NSColor *tintColor) {
-    NSBox *pill = [[NSBox alloc] initWithFrame:NSZeroRect];
-    pill.translatesAutoresizingMaskIntoConstraints = NO;
-    pill.boxType = NSBoxCustom;
-    pill.borderWidth = 0.0;
-    pill.cornerRadius = 4.0;
-    pill.fillColor = [tintColor colorWithAlphaComponent:0.15];
-    pill.contentViewMargins = NSMakeSize(6.0, 1.5);
-    NSTextField *lbl = SLMakeLabel(text, 10.5, NSFontWeightSemibold, tintColor);
-    NSView *content = pill.contentView;
-    [content addSubview:lbl];
-    [NSLayoutConstraint activateConstraints:@[
-        [lbl.topAnchor constraintEqualToAnchor:content.topAnchor],
-        [lbl.bottomAnchor constraintEqualToAnchor:content.bottomAnchor],
-        [lbl.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
-        [lbl.trailingAnchor constraintEqualToAnchor:content.trailingAnchor],
-    ]];
-    return pill;
-}
-
 static inline NSView *SLBuildVersionPageView(
     NSDictionary *snap,
     BOOL en,
@@ -90,7 +70,7 @@ static inline NSView *SLBuildVersionPageView(
     [primaryBtn setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
     [primaryBtn setContentCompressionResistancePriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
 
-    NSButton *releasesBtn = [NSButton buttonWithTitle:(en ? @"Releases ↗" : @"发布页 ↗")
+    NSButton *releasesBtn = [NSButton buttonWithTitle:(en ? @"Releases" : @"发布页")
                                                target:target
                                                action:releasesAction];
     releasesBtn.translatesAutoresizingMaskIntoConstraints = NO;
@@ -170,14 +150,8 @@ static inline NSView *SLBuildVersionPageView(
         szu::mac::layout::kSectionFontSize, NSFontWeightSemibold, [NSColor labelColor]);
     NSTextField *repoLbl = SLMakeLabel(vp[@"repo_slug"] ?: @"", 11.5, NSFontWeightRegular, [NSColor secondaryLabelColor]);
 
-    NSScrollView *scrollView = [[NSScrollView alloc] initWithFrame:NSZeroRect];
-    scrollView.translatesAutoresizingMaskIntoConstraints = NO;
-    scrollView.drawsBackground = NO;
-    scrollView.hasVerticalScroller = YES;
-
-    FlippedDocumentView *docView = [[FlippedDocumentView alloc] initWithFrame:NSMakeRect(0, 0, 640, 220)];
-    docView.translatesAutoresizingMaskIntoConstraints = NO;
-    scrollView.documentView = docView;
+    NSScrollView *scrollView = SLScrollView();
+    NSView *docView = scrollView.documentView;
 
     NSArray *entries = [vp[@"changelog"] isKindOfClass:[NSArray class]] ? vp[@"changelog"] : @[];
     NSView *prevEntry = nil;
@@ -203,7 +177,8 @@ static inline NSView *SLBuildVersionPageView(
 
         NSString *badge = [entry[@"status_badge"] isKindOfClass:[NSString class]] ? entry[@"status_badge"] : @"";
         BOOL isRemoteNew = [entry[@"is_remote_new"] boolValue];
-        NSBox *pill = badge.length > 0 ? SLMakeVersionPill(badge, isRemoteNew ? [NSColor systemOrangeColor] : accentColor) : nil;
+        NSTextField *badgeLabel = badge.length ? SLMakeLabel(badge, 11, NSFontWeightSemibold,
+            isRemoteNew ? NSColor.systemOrangeColor : accentColor) : nil;
 
         NSTextField *summaryLbl = [NSTextField wrappingLabelWithString:(entry[@"summary"] ?: @"")];
         summaryLbl.translatesAutoresizingMaskIntoConstraints = NO;
@@ -215,7 +190,7 @@ static inline NSView *SLBuildVersionPageView(
 
         [row addSubview:tagLbl];
         [row addSubview:entryTitle];
-        if (pill) { [row addSubview:pill]; }
+        if (badgeLabel) { [row addSubview:badgeLabel]; }
         [row addSubview:dateLbl];
         [row addSubview:summaryLbl];
 
@@ -231,11 +206,11 @@ static inline NSView *SLBuildVersionPageView(
             [summaryLbl.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-6.0],
             [summaryLbl.bottomAnchor constraintEqualToAnchor:row.bottomAnchor constant:-6.0],
         ]];
-        if (pill) {
+        if (badgeLabel) {
             [NSLayoutConstraint activateConstraints:@[
-                [pill.leadingAnchor constraintEqualToAnchor:entryTitle.trailingAnchor constant:8.0],
-                [pill.centerYAnchor constraintEqualToAnchor:tagLbl.centerYAnchor],
-                [pill.trailingAnchor constraintLessThanOrEqualToAnchor:dateLbl.leadingAnchor constant:-10.0],
+                [badgeLabel.leadingAnchor constraintEqualToAnchor:entryTitle.trailingAnchor constant:8.0],
+                [badgeLabel.centerYAnchor constraintEqualToAnchor:tagLbl.centerYAnchor],
+                [badgeLabel.trailingAnchor constraintLessThanOrEqualToAnchor:dateLbl.leadingAnchor constant:-10.0],
             ]];
         } else {
             [entryTitle.trailingAnchor constraintLessThanOrEqualToAnchor:dateLbl.leadingAnchor constant:-10.0].active = YES;
@@ -252,6 +227,9 @@ static inline NSView *SLBuildVersionPageView(
     }
     if (prevEntry) {
         [prevEntry.bottomAnchor constraintEqualToAnchor:docView.bottomAnchor constant:-4.0].active = YES;
+    } else {
+        SLFill(docView, SLMakeLabel(en ? @"No release notes available." : @"暂无版本记录。",
+                                    12, NSFontWeightRegular, NSColor.secondaryLabelColor), 0, 8);
     }
 
     NSBox *archSep = [[NSBox alloc] initWithFrame:NSZeroRect];
@@ -280,10 +258,6 @@ static inline NSView *SLBuildVersionPageView(
         [scrollView.leadingAnchor constraintEqualToAnchor:c2.leadingAnchor],
         [scrollView.trailingAnchor constraintEqualToAnchor:c2.trailingAnchor],
         [scrollView.bottomAnchor constraintEqualToAnchor:archSep.topAnchor constant:-6.0],
-
-        [docView.topAnchor constraintEqualToAnchor:scrollView.contentView.topAnchor],
-        [docView.leadingAnchor constraintEqualToAnchor:scrollView.contentView.leadingAnchor],
-        [docView.trailingAnchor constraintEqualToAnchor:scrollView.contentView.trailingAnchor],
 
         [archSep.leadingAnchor constraintEqualToAnchor:c2.leadingAnchor],
         [archSep.trailingAnchor constraintEqualToAnchor:c2.trailingAnchor],
