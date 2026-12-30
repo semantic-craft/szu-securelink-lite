@@ -242,9 +242,11 @@
         [empty.heightAnchor constraintEqualToAnchor:self.scrollView.contentView.heightAnchor constant:-8].active = YES;
         return;
     }
+    BOOL searching = self.query.length > 0;
     for (NSDictionary *category in categories) {
         NSArray *items = category[@"items"];
-        BOOL collapsed = [category[@"collapsed"] boolValue];
+        if (searching && !items.count) continue;
+        BOOL collapsed = searching ? NO : [category[@"collapsed"] boolValue];
         NSString *title = [NSString stringWithFormat:@"%@ (%lu)", category[@"title"], (unsigned long)items.count];
         NSButton *toggle = SLSmallButton(title, self, @selector(toggleCategory:));
         toggle.bordered = NO;

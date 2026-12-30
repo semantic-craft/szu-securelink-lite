@@ -5,7 +5,7 @@ use szu_securelink_rs::gpui_window::WorkbenchWindow;
 use szu_securelink_rs::host_api::{build_native_snapshot, dispatch_window_request};
 use szu_securelink_rs::tunnel_actor::{
     ActorTunnelState, EngineActiveNotice, GenerationId, SessionCommand, SessionEvent, TunnelHandle,
-    parse_worker_failure_line, step_liveness_check,
+    parse_worker_failure_line, step_liveness_check, step_worker_activated,
 };
 
 fn notice() -> EngineActiveNotice {
@@ -76,6 +76,23 @@ fn liveness_leaves_route_setup_to_the_watchdog() {
             assert_eq!(state, ActorTunnelState::Connecting { watchdog_spawned });
         }
     }
+}
+
+#[test]
+fn worker_activated_resyncs_actor_after_renewal_liveness_drop_and_rejects_stale_gen() {
+    let generation = GenerationId(4);
+    let mut state = ActorTunnelState::Connected(notice());
+    assert!(step_liveness_check(&mut state, generation, None).is_some());
+    assert_eq!(state, ActorTunnelState::Disconnected);
+    assert_eq!(step_worker_activated(&mut state, GenerationId(3), generation, notice()), None);
+    assert_eq!(state, ActorTunnelState::Disconnected);
+    let mut renewed = notice();
+    renewed.interface = "utun7".into();
+    assert_eq!(
+        step_worker_activated(&mut state, generation, generation, renewed.clone()),
+        Some(SessionEvent::TunnelActive { generation, notice: renewed.clone() })
+    );
+    assert_eq!(state, ActorTunnelState::Connected(renewed));
 }
 
 fn failure(id: u64) -> SessionEvent {

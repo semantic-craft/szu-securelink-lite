@@ -173,12 +173,6 @@ std::optional<std::string> read_trimmed(const std::string &path) {
 
 int main(int argc, char **argv) {
     setvbuf(stderr, nullptr, _IONBF, 0);  // launchd redirects stderr to a file
-    struct stat log_stat{};
-    if (::fstat(STDERR_FILENO, &log_stat) == 0 && S_ISREG(log_stat.st_mode) &&
-        log_stat.st_size > 1024 * 1024 && ::ftruncate(STDERR_FILENO, 0) == 0 &&
-        ::lseek(STDERR_FILENO, 0, SEEK_SET) == 0) {
-        std::fputs("executor: log truncated (>1 MiB)\n", stderr);
-    }
     ::signal(SIGPIPE, SIG_IGN);  // engine may drop first; marker write reports EPIPE
     const auto allowed_uid_text = arg_value(argc, argv, "--allowed-uid");
     const auto cdhash_file = arg_value(argc, argv, "--engine-cdhash-file");
@@ -246,6 +240,15 @@ int main(int argc, char **argv) {
             return 71;
         }
     } else {
+        struct stat log_stat{};
+        struct stat expected_stat{};
+        if (::fstat(STDERR_FILENO, &log_stat) == 0 && S_ISREG(log_stat.st_mode) &&
+            log_stat.st_size > 1024 * 1024 &&
+            ::stat("/var/log/szu-executor.log", &expected_stat) == 0 &&
+            log_stat.st_dev == expected_stat.st_dev && log_stat.st_ino == expected_stat.st_ino &&
+            ::ftruncate(STDERR_FILENO, 0) == 0 && ::lseek(STDERR_FILENO, 0, SEEK_SET) == 0) {
+            std::fputs("executor: log truncated (>1 MiB)\n", stderr);
+        }
         int *sockets = nullptr;
         size_t count = 0;
         if (launch_activate_socket("Listeners", &sockets, &count) != 0 || count == 0 || !sockets) {

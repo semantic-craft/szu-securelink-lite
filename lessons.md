@@ -22,13 +22,24 @@
 - 复发记录：Seen <N>x (<YYYY-MM-DD, ...>)；<每次独立发生的证据；修复提交数与重试次数不计入。>
 ```
 
+### 静态路由不得与 `plan.dns_host_routes` 重叠键位，且特权执行器不得在 launchd 空闲态无限常驻
+
+**静态校内路由展开必须跳过已由 `plan.dns_host_routes` 拥有的 `/32` 路由，特权执行器在 launchd 模式下空闲 15 秒自动退出，且 Worker 失败必须通过结构化 `FAILURE:` 透传到 UI 与 CLI。**
+
+- 标签：#事务漂移 #可靠性 #诊断
+- 起因与后果：会话 `ec58644f` 排查发现四重叠加缺陷：① `vendor-static-routes.json` 含 `192.168.247.6/32` 与 `210.39.0.33/32`，覆盖了 `plan.dns_host_routes` 在事务表 `current[op.key]` 中的归属，导致每次拆路由必然报 `record-drift:operations[2/3]` 并滞留 `utun`；② `executor_main.mm` 阻塞 `accept` 无空闲超时，导致旧进程连续常驻多日，触发 `waitForExecutorTeardown` 每次首次建连空等 20 秒，且高频 heartbeat 撑大 `/var/log/szu-executor.log` 至 11 MiB；③ Worker 以空 `catch {}` 吞掉异常，导致 UI 与 CLI 无法呈现真实失败原因；④ `scripts/health-check` 二次查询 `status_daemon` 且运行 `lsregister -dump` 导致耗时 26 秒并触发两次超时。
+- 修复与证据：[`native/network-helper/plan_ops.hpp`](native/network-helper/plan_ops.hpp) 与 [`scripts/network_plan.py`](scripts/network_plan.py) 在静态路由展开阶段过滤已由 DNS 主机路由覆盖的 CIDR；[`native/network-helper/executor_main.mm`](native/network-helper/executor_main.mm) 加入 launchd 15 秒 `poll` 空闲退出与匹配 `/var/log/szu-executor.log` inode 的安全截断；[`Sources/SecureLinkTransport/OpenVPN/OpenVPNDataSession.swift`](Sources/SecureLinkTransport/OpenVPN/OpenVPNDataSession.swift) 与 [`src/tunnel_actor.rs`](src/tunnel_actor.rs) 打通结构化 `FAILURE:` 分类、15 秒探活与唤醒重校、以及续期后 `WorkerActivated` 状态同步；[`scripts/health-check`](scripts/health-check) 复用单次查询并改用 `LSCopyDefaultHandlerForURLScheme`（耗时降至 0.16s）。离线测试矩阵全部通过；已安装的系统级 `/Library/PrivilegedHelperTools/local.szu.securelink.helper-executor` 需用户授权替换生效，真实校园网实机建连待用户环境复测。
+- 正确做法（Done right）：差分测试（`tests/test_plan_ops.py` + `tunnel_transaction_test.mm`）校验静态路由与 DNS 路由互不抢占键位；`ControlBroker` 对齐连接代数防止旧断开事件提前中止新 `ensure`；`health-check` 遇 `launchctl` 超时须判 `unknown` 而非 `healthy`。
+- 验证点：运行 `./scripts/check`、`deslop-please`、`python3 scripts/health-check`。
+- 复发记录：Seen 1x（2026-12-30，`ec58644f` 会话排障取证 `/var/log/szu-executor.log` 与 `/var/log/szu-executor-journal.json`）。
+
 ### 隧道状态同步必须以真实 `utun` 接口为准，严禁在路由装填窗口内用短超时看门狗杀进程或用乐观代数丢弃激活事件
 
 **隧道激活以 `ifconfig utun<N>` 出现 `1.1.x.x --> 1.1.96.1` 为准，看门狗只做激活接管不做定时强杀，窗口层无条件采信 `TunnelActive` 并拒绝非连接态的迟到 `PHASE:`。**
 
 - 标签：#状态机 #并发 #验收
 - 起因与后果：用户两次反馈客户端卡在「正在连接中... 正在建立零信任网络隧道并同步深大内网路由与 DNS...」。取证 `/var/log/szu-executor.log` 与 Unified Log 发现四重叠加原因：① 官方 `helper-executor` 在 `utun4` 配置好 `1.1.96.100 --> 1.1.96.1`（`t = +0.25s`）后，顺序派生 133 次 `/sbin/route -n add` 耗时 `11.4s` 才把 `utun4` fd 交还给 `executor-engine`；② `App.swift` 在 `--headless-tunnel-worker` 模式下先阻塞 `504ms` 拉取 `getApplications`，且 `detail.didSet` 与 `setConnectionPhase` 重复打印 `PHASE:`，触发 3 个并发看门狗线程每秒跑 `ping -c 1 -t 1 1.1.96.1` 阻塞 Actor 队列，并在 `14s` 时调用 `run_auto_repair` 误杀刚建好的隧道；③ 子进程退出时 `setConnectionPhase` 在非 `.connecting` 状态补发 `PHASE:`，且 Rust 侧忽略 `stderr` EOF；④ `WorkbenchWindow` 乐观递增 `self.generation` 后用 `generation < self.generation` 丢弃了 Actor 发回的 `TunnelActive`。
-- 修复与证据：[`Sources/SecureLinkApp/App.swift`](Sources/SecureLinkApp/App.swift) 在 `--headless-tunnel-worker` 下跳过前置 `getApplications`、`onActive` 直接写 `FileHandle.standardError`、仅在 `status == .connecting` 时输出单次 `PHASE:`；[`src/tunnel_actor.rs`](src/tunnel_actor.rs) 引入 `ActorTunnelState` 与纯函数 `step_watchdog_tick`、用 `probe_connecting_campus_utun` 在 `utun` 挂载瞬间（`0.25s`）即判定激活、移除看门狗自动强杀并补齐 `stderr` EOF 收尾；[`src/desktop/window.rs`](src/desktop/window.rs) 无条件采信 `TunnelActive` 并限制 `ConnectingPhase` 仅在 `Connecting` 态生效。
+- 修复与证据：[`Sources/SecureLinkApp/SessionModel.swift`](Sources/SecureLinkApp/SessionModel.swift)（原 `App.swift`，已移除旧 SwiftUI 并拆分为纯 Foundation `Main.swift`/`SessionModel.swift`/`EngineLocator.swift`）在 `--headless-tunnel-worker` 下跳过前置 `getApplications`、`onActive` 直接写 `FileHandle.standardError`、仅在 `status == .connecting` 时输出单次 `PHASE:`；[`src/tunnel_actor.rs`](src/tunnel_actor.rs) 引入 `ActorTunnelState` 与纯函数 `step_watchdog_tick`、用 `probe_connecting_campus_utun` 在 `utun` 挂载瞬间（`0.25s`）即判定激活、移除看门狗自动强杀并补齐 `stderr` EOF 收尾；[`src/desktop/window.rs`](src/desktop/window.rs) 无条件采信 `TunnelActive` 并限制 `ConnectingPhase` 仅在 `Connecting` 态生效。
 - 正确做法（Done right）：跨进程状态机用显式枚举 [`ActorTunnelState`](src/tunnel_actor.rs) 建模，把状态迁移抽成纯函数 [`step_watchdog_tick`](src/tunnel_actor.rs) 并与 [`WorkbenchWindow::apply_session_event`](src/desktop/window.rs) 一起写回归测试（参见 [AGENTS.md](AGENTS.md) 规则表）。
 - 验证点：运行 `cargo test --offline test_beginner_auto_connect_tray_pins_and_sparkle` 与 `cargo clippy --offline --all-targets -- -D warnings`，核对 `wc -l src/*.rs src/*/*.rs` 所有文件不超过 400 行。
 - 复发记录：Seen 2x（2026-11-07 17:42、2026-11-07 18:49，均在 CAS 回跳后卡在「正在建立零信任网络隧道」）。

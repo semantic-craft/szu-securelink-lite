@@ -25,6 +25,8 @@ pub enum SessionCommand {
     Repair,
     /// Watchdog check triggered during `Connecting` to adopt a newly configured `utun`.
     WatchdogTick { generation: GenerationId, elapsed_secs: u64 },
+    /// Syncs actor state when the active worker reports a live `utun` (including post-renewal).
+    WorkerActivated { generation: GenerationId, notice: EngineActiveNotice },
     /// Periodic interface check for an already connected tunnel.
     CheckLiveness,
     /// Revalidate or adopt a tunnel after macOS wakes.
@@ -153,6 +155,14 @@ pub fn step_watchdog_tick(state: &mut ActorTunnelState, tick_gen: GenerationId, 
     None
 }
 
+/// Syncs actor state when the current-generation worker reports an active `utun`.
+#[must_use]
+pub fn step_worker_activated(state: &mut ActorTunnelState, active_gen: GenerationId, current_gen: GenerationId, notice: EngineActiveNotice) -> Option<SessionEvent> {
+    if active_gen != current_gen { return None; }
+    *state = ActorTunnelState::Connected(notice.clone());
+    Some(SessionEvent::TunnelActive { generation: current_gen, notice })
+}
+
 /// Only the watchdog may adopt an interface while routes are being installed.
 #[must_use]
 pub fn step_liveness_check(state: &mut ActorTunnelState, current_gen: GenerationId, probed: Option<EngineActiveNotice>) -> Option<SessionEvent> {
@@ -248,6 +258,7 @@ impl TunnelActor {
                             terminate_child(&mut active_child, &mut active_stdin);
                             state = ActorTunnelState::Disconnected;
                             let _ = evt_tx.try_send(SessionEvent::Disconnected { generation, reason: "已断开校园网隧道".to_string() });
+                            generation = GenerationId(generation.0 + 1);
                         } else {
                             generation = GenerationId(generation.0 + 1);
                             start_connection(&config, generation, &mut active_child, &mut active_stdin, &mut state, &evt_tx, &actor_cmd_tx);
@@ -263,9 +274,10 @@ impl TunnelActor {
                     }
                     SessionCommand::WatchdogTick { generation: tick_gen, .. } => {
                         if tick_gen != generation || !matches!(state, ActorTunnelState::Connecting { .. }) { continue; }
-                        if let Some(evt) = step_watchdog_tick(&mut state, tick_gen, generation, probe_connecting_campus_utun()) {
-                            let _ = evt_tx.try_send(evt);
-                        }
+                        if let Some(evt) = step_watchdog_tick(&mut state, tick_gen, generation, probe_connecting_campus_utun()) { let _ = evt_tx.try_send(evt); }
+                    }
+                    SessionCommand::WorkerActivated { generation: active_gen, notice } => {
+                        if let Some(evt) = step_worker_activated(&mut state, active_gen, generation, notice) { let _ = evt_tx.try_send(evt); }
                     }
                     SessionCommand::HandleCallbackUrl(raw) => {
                         if let Some(valid_cb) = validate_securelink_callback_url(&raw) {
@@ -288,11 +300,9 @@ impl TunnelActor {
                         terminate_child(&mut active_child, &mut active_stdin);
                         state = ActorTunnelState::Disconnected;
                         let _ = evt_tx.try_send(SessionEvent::Disconnected { generation, reason: "已断开校园网隧道".to_string() });
+                        generation = GenerationId(generation.0 + 1);
                     }
-                    SessionCommand::Shutdown => {
-                        terminate_child(&mut active_child, &mut active_stdin);
-                        break;
-                    }
+                    SessionCommand::Shutdown => { terminate_child(&mut active_child, &mut active_stdin); break; }
                 }
             }
         });
@@ -303,9 +313,7 @@ impl TunnelActor {
 fn open_url_reaped(url: &str) {
     if valid_url(url) {
         let owned = url.to_string();
-        thread::spawn(move || {
-            let _ = Command::new("/usr/bin/open").arg(&owned).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
-        });
+        thread::spawn(move || { let _ = Command::new("/usr/bin/open").arg(&owned).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status(); });
     }
 }
 
@@ -313,23 +321,15 @@ fn spawn_watchdog(generation: GenerationId, cmd_tx: Sender<SessionCommand>) {
     thread::spawn(move || {
         for step in 1..=15 {
             thread::sleep(Duration::from_secs(1));
-            if cmd_tx.try_send(SessionCommand::WatchdogTick { generation, elapsed_secs: step }).is_err() {
-                break;
-            }
+            if cmd_tx.try_send(SessionCommand::WatchdogTick { generation, elapsed_secs: step }).is_err() { break; }
         }
     });
 }
 
 fn terminate_child(slot: &mut Option<Child>, stdin_slot: &mut Option<ChildStdin>) {
-    if let Some(mut stdin) = stdin_slot.take() {
-        let _ = writeln!(stdin, "DISCONNECT");
-        let _ = stdin.flush();
-    }
+    if let Some(mut stdin) = stdin_slot.take() { let _ = writeln!(stdin, "DISCONNECT"); let _ = stdin.flush(); }
     thread::sleep(Duration::from_millis(120));
-    if let Some(mut child) = slot.take() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
+    if let Some(mut child) = slot.take() { let _ = child.kill(); let _ = child.wait(); }
     let _ = Command::new("/usr/bin/pkill").args(["-TERM", "-f", "executor-engine --data-session"]).status();
     let _ = Command::new("/usr/bin/pkill").args(["-TERM", "-f", "szu-securelink-diagnostic --headless-tunnel-worker"]).status();
 }
@@ -367,8 +367,7 @@ fn start_connection(config: &TunnelConfig, generation: GenerationId, active_chil
                 let (mut ended, mut watchdog_started) = (false, false);
                 for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                     if let Some(notice) = parse_engine_active_line(&line) {
-                        let _ = tx.try_send(SessionEvent::TunnelActive { generation, notice });
-                        let _ = w_tx.try_send(SessionCommand::WatchdogTick { generation, elapsed_secs: 0 });
+                        let _ = w_tx.try_send(SessionCommand::WorkerActivated { generation, notice });
                     } else if let Some((code, message)) = parse_worker_failure_line(&line) {
                         let _ = tx.try_send(SessionEvent::FailureDiagnostic { generation, code, message });
                     } else if let Some(url) = line.trim().strip_prefix("OPEN_URL: ") {

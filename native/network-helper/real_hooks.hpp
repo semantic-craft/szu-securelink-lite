@@ -279,7 +279,7 @@ public:
     void set_lease_identity(const std::string &value) { lease_identity_ = value; }
     bool close_tunnel(int fd) {
         if (utun_ && !utun_->name.empty()) {
-            (void)spawn_and_wait("/sbin/ifconfig", {"/sbin/ifconfig", utun_->name, "down"});
+            (void)spawn_and_wait({"/sbin/ifconfig", utun_->name, "down"});
         }
         const bool closed = utun_ && utun_->close(fd);
         if (closed) {

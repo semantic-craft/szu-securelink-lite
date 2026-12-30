@@ -35,6 +35,18 @@ class TunnelTransactionTests(unittest.TestCase):
     def test_engine_transaction_scenarios_pass(self):
         self._run_mm_scenarios("engine_transaction_test.mm")
 
+    def test_executor_daemon_compiles_under_strict_warnings(self):
+        with tempfile.TemporaryDirectory(prefix="executor-daemon-") as temporary:
+            binary = Path(temporary) / "executor-daemon"
+            build = subprocess.run([
+                "xcrun", "clang++", "-std=c++17", "-O1", "-Wall", "-Wextra", "-Werror",
+                "-framework", "Foundation", "-framework", "Security",
+                "-framework", "SystemConfiguration", "-lbsm",
+                str(ROOT / "native/network-helper/executor_main.mm"),
+                str(ROOT / "native/network-helper/ipc.mm"), "-o", str(binary),
+            ], capture_output=True, timeout=120)
+            self.assertEqual(build.returncode, 0, build.stderr.decode())
+
 
 if __name__ == "__main__":
     unittest.main()

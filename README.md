@@ -37,7 +37,7 @@
 
 在校外查知网、看外文数据库、进报账系统时，我们只需要一个干净好用的校园网客户端，不想为了连一次内网而在电脑里常驻整套 Electron 渲染进程（官方完整进程组实测约 `655 MiB` RSS）和一堆用不上的后台监控服务。
 
-**荔连（SZU SecureLink）** 采用 **100% Safe Rust 领域内核 + macOS 原生 AppKit 界面（`NSWindow` / `NSGlassEffectView`）**，直接对接深圳大学 CAS 统一身份认证与 OpenVPN3 零信任数据面，在完全退出官方客户端进程的情况下独立完成校园网接入。
+**荔连（SZU SecureLink）** 采用 **100% Safe Rust 领域内核 + macOS 原生 AppKit 界面（`NSWindow` / 模块化视图控制器，零 SwiftUI 依赖）**，直接对接深圳大学 CAS 统一身份认证与 OpenVPN3 零信任数据面，在完全退出官方客户端进程的情况下独立完成校园网接入。
 
 ## 核心特性
 
@@ -94,7 +94,7 @@ szu-securelink diagnose --json
 
 <h2 id="english">English</h2>
 
-**Lilian (荔连 · SZU SecureLink)** is a native macOS zero-trust campus network client for Shenzhen University (SZU), built with a 100% Safe Rust core and native macOS AppKit UI (`NSWindow` + `NSGlassEffectView`).
+**Lilian (荔连 · SZU SecureLink)** is a native macOS zero-trust campus network client for Shenzhen University (SZU), built with a 100% Safe Rust core and native macOS AppKit UI (zero SwiftUI).
 
 ### Download for macOS
 
@@ -110,7 +110,7 @@ Connecting to the campus network to look up a paper or submit a reimbursement sh
 
 ### Highlights
 
-- **True macOS Native AppKit UI**: Built with a `#![forbid(unsafe_code)]` Rust domain core and native AppKit (`NSWindow`, `NSSwitch`, `NSPopUpButton`, `NSSearchField`, `?` info-tip popovers, and macOS 26 `NSGlassEffectView`) over a versioned JSON host contract.
+- **True macOS Native AppKit UI**: Built with a `#![forbid(unsafe_code)]` Rust domain core and modular native AppKit controllers (`NSWindow`, `NSSwitch`, `NSPopUpButton`, `NSSearchField` with IME-safe live filtering, custom shortcut `NSAlert` sheet, inline Network Diagnostics view, and `?` info-tip popovers) over a versioned JSON host contract.
 - **Collapsible Campus Workbench & Menu Bar Pins**: Groups 14 campus and library services, including the graduation thesis system, into collapsible sections with 4 customizable menu-bar pins. Clicking any service while disconnected initiates CAS sign-in and opens the target page as soon as `utun` comes up.
 - **Built-In Self-Repair & Instant `utun` Adoption**: Adopts the campus `utun` interface as soon as `executor-engine` assigns the virtual IPv4 address (`~0.25s` after handshake) and includes a one-click **Auto-Repair** action to clear stale processes and flush DNS cache.
 - **Browser-Only CAS Sign-In**: You sign in only inside your default browser on the official SZU CAS page. The client validates one-time `securelink://` callback tickets and never sees or stores your password.

@@ -42,20 +42,13 @@ swift build -c release
 cargo build --release --bin szu-securelink
 binary_dir=$(swift build -c release --show-bin-path)
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/zh_CN.lproj" "$app/Contents/Resources/en.lproj"
-case "$app" in
-    *CAS-diagnostic.app)
-        cp "$binary_dir/szu-securelink" "$app/Contents/MacOS/szu-securelink"
-        ;;
-    *)
-        cp "target/release/szu-securelink" "$app/Contents/MacOS/szu-securelink"
-        cp "$binary_dir/szu-securelink" "$app/Contents/MacOS/szu-securelink-diagnostic"
-        if [ -x out/executor-build/executor-engine ]; then
-            cp -p out/executor-build/executor-engine "$app/Contents/MacOS/executor-engine"
-        elif [ -x out/openvpn3/build/szu-openvpn3-data-engine ]; then
-            cp -p out/openvpn3/build/szu-openvpn3-data-engine "$app/Contents/MacOS/szu-openvpn3-data-engine"
-        fi
-        ;;
-esac
+cp "target/release/szu-securelink" "$app/Contents/MacOS/szu-securelink"
+cp "$binary_dir/szu-securelink" "$app/Contents/MacOS/szu-securelink-diagnostic"
+if [ -x out/executor-build/executor-engine ]; then
+    cp -p out/executor-build/executor-engine "$app/Contents/MacOS/executor-engine"
+elif [ -x out/openvpn3/build/szu-openvpn3-data-engine ]; then
+    cp -p out/openvpn3/build/szu-openvpn3-data-engine "$app/Contents/MacOS/szu-openvpn3-data-engine"
+fi
 icon_src=""
 if [ -f assets/app-icon.png ]; then
     icon_src="assets/app-icon.png"
@@ -137,9 +130,8 @@ info = {
     'LSMinimumSystemVersion':'13.0',
     'NSHighResolutionCapable':True,
     'SUEnableAutomaticChecks':True,
+    'CFBundleURLTypes': [{'CFBundleURLName':'荔连 · SZU SecureLink Zero Trust','CFBundleURLSchemes':['securelink']}],
 }
-if not sys.argv[2].endswith('CAS-diagnostic.app'):
-    info['CFBundleURLTypes'] = [{'CFBundleURLName':'荔连 · SZU SecureLink Zero Trust','CFBundleURLSchemes':['securelink']}]
 with open(sys.argv[1], 'wb') as f:
     plistlib.dump(info, f)
 PYINFO

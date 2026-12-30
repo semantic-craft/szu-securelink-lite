@@ -23,23 +23,12 @@ pub type UrlOpener = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlCommand {
-    Status,
-    Ensure { timeout_secs: u64 },
-    OpenSso { shortcut_id: String, timeout_secs: u64, open_browser: bool },
-    Repair { timeout_secs: u64 },
-    Disconnect,
-    Shortcuts,
-    Callback { raw_url: String },
+    Status, Ensure { timeout_secs: u64 }, OpenSso { shortcut_id: String, timeout_secs: u64, open_browser: bool },
+    Repair { timeout_secs: u64 }, Disconnect, Shortcuts, Callback { raw_url: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CliInvocation {
-    Gui,
-    Callback { raw_url: String },
-    Cli { command: ControlCommand, json: bool },
-    Diagnose { json: bool },
-    Mcp,
-}
+pub enum CliInvocation { Gui, Callback { raw_url: String }, Cli { command: ControlCommand, json: bool }, Diagnose { json: bool }, Mcp }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TunnelPhase { Disconnected, Connecting, Connected, AttentionRequired }
@@ -71,17 +60,9 @@ impl ControlResponse {
             "target_url": self.target_url, "shortcut_id": self.shortcut_id, "error_code": self.error_code, "message": self.message,
         });
         if self.action == "shortcuts" {
-            let shortcuts: Vec<_> = default_shortcuts().into_iter().map(|shortcut| {
-                let category = match shortcut.category {
-                    ShortcutCategory::CampusAffairs => "campus_affairs",
-                    ShortcutCategory::AcademicDatabases => "academic_databases",
-                    ShortcutCategory::Custom => "custom",
-                };
-                json!({
-                    "id": shortcut.id, "name": shortcut.name, "url": shortcut.url,
-                    "subtitle": shortcut.subtitle, "category": category,
-                    "is_favorite": shortcut.is_favorite, "is_built_in": shortcut.is_built_in,
-                })
+            let shortcuts: Vec<_> = default_shortcuts().into_iter().map(|s| {
+                let category = match s.category { ShortcutCategory::CampusAffairs => "campus_affairs", ShortcutCategory::AcademicDatabases => "academic_databases", ShortcutCategory::Custom => "custom" };
+                json!({ "id": s.id, "name": s.name, "url": s.url, "subtitle": s.subtitle, "category": category, "is_favorite": s.is_favorite, "is_built_in": s.is_built_in })
             }).collect();
             response["shortcuts"] = json!(shortcuts);
         }
@@ -191,7 +172,10 @@ pub(crate) fn resolve_shortcut_target(raw_id: &str) -> Option<(String, String)> 
     default_shortcuts().into_iter().find(|s| s.id.eq_ignore_ascii_case(q) || s.id.strip_prefix("szu-").is_some_and(|st| st.eq_ignore_ascii_case(q)) || s.name == q).map(|s| (s.id, s.url))
 }
 
-pub struct ControlBroker { state: Mutex<TunnelSnapshot>, cv: Condvar, actor: TunnelHandle, url_opener: UrlOpener }
+#[derive(Default)]
+struct BrokerState { snap: TunnelSnapshot, pending_disconnects: usize, last_gen: u64, min_wait_gen: u64 }
+
+pub struct ControlBroker { state: Mutex<BrokerState>, cv: Condvar, actor: TunnelHandle, url_opener: UrlOpener }
 
 impl ControlBroker {
     #[must_use] pub fn new(actor: TunnelHandle) -> Arc<Self> {
@@ -201,45 +185,62 @@ impl ControlBroker {
             Ok(())
         });
         let broker = Self::with_opener(actor, opener);
-        if let Ok(mut guard) = broker.state.lock() { reconcile_utun_probe(&mut guard, probe_connecting_campus_utun().map(|n| (n.interface, n.virtual_ipv4)), now_epoch_secs()); }
+        if let Ok(mut guard) = broker.state.lock() { reconcile_utun_probe(&mut guard.snap, probe_connecting_campus_utun().map(|n| (n.interface, n.virtual_ipv4)), now_epoch_secs()); }
         broker
     }
     #[must_use] pub fn with_opener(actor: TunnelHandle, url_opener: UrlOpener) -> Arc<Self> {
-        Arc::new(Self { state: Mutex::new(TunnelSnapshot::default()), cv: Condvar::new(), actor, url_opener })
+        Arc::new(Self { state: Mutex::new(BrokerState::default()), cv: Condvar::new(), actor, url_opener })
     }
     pub fn ingest_event(&self, event: &SessionEvent) {
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        apply_event_to_snapshot(&mut guard, event, now_epoch_secs()); self.cv.notify_all();
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let event_gen = match event {
+            SessionEvent::ConnectingPhase { generation, .. } | SessionEvent::TunnelActive { generation, .. }
+            | SessionEvent::Disconnected { generation, .. } | SessionEvent::FailureDiagnostic { generation, .. } => Some(generation.0),
+            _ => None,
+        };
+        if let Some(g) = event_gen { st.last_gen = st.last_gen.max(g); }
+        match event {
+            SessionEvent::Disconnected { generation, .. } => {
+                let stale_disconnect = st.pending_disconnects > 0;
+                if stale_disconnect { st.pending_disconnects -= 1; }
+                if st.snap.phase == TunnelPhase::Connecting && (stale_disconnect || generation.0 <= st.min_wait_gen) { return; }
+            }
+            SessionEvent::FailureDiagnostic { generation, .. } if st.snap.phase == TunnelPhase::Connecting && (st.pending_disconnects > 0 || generation.0 <= st.min_wait_gen) => return,
+            SessionEvent::ConnectingPhase { generation, .. } | SessionEvent::TunnelActive { generation, .. } if generation.0 > st.min_wait_gen => { st.pending_disconnects = 0; }
+            _ => {}
+        }
+        apply_event_to_snapshot(&mut st.snap, event, now_epoch_secs()); self.cv.notify_all();
     }
-    fn wait_for_connected(&self, guard: std::sync::MutexGuard<'_, TunnelSnapshot>, action: &str, timeout_secs: u64) -> ControlResponse {
-        let (snap, _) = self.cv.wait_timeout_while(guard, Duration::from_secs(timeout_secs.max(1)),
-            |s| s.phase == TunnelPhase::Connecting).unwrap_or_else(|e| e.into_inner());
-        let err = match snap.phase {
+    fn wait_for_connected(&self, guard: std::sync::MutexGuard<'_, BrokerState>, action: &str, timeout_secs: u64) -> ControlResponse {
+        let (st, _) = self.cv.wait_timeout_while(guard, Duration::from_secs(timeout_secs.max(1)),
+            |s| s.snap.phase == TunnelPhase::Connecting).unwrap_or_else(|e| e.into_inner());
+        let err = match st.snap.phase {
             TunnelPhase::Connected => None,
-            TunnelPhase::Disconnected => Some(snap.last_error_code.as_deref().unwrap_or("disconnected")),
+            TunnelPhase::Disconnected => Some(st.snap.last_error_code.as_deref().unwrap_or("disconnected")),
             TunnelPhase::AttentionRequired => Some("attention_required"),
             TunnelPhase::Connecting => Some("connect_timeout"),
         };
-        ControlResponse::new(err.is_none(), action, snap.clone(), err, snap.status_line.clone())
+        ControlResponse::new(err.is_none(), action, st.snap.clone(), err, st.snap.status_line.clone())
     }
     #[must_use] pub fn handle_command(&self, cmd: ControlCommand) -> ControlResponse {
         match cmd {
             ControlCommand::Status => {
-                let snap = self.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let snap = self.state.lock().unwrap_or_else(|e| e.into_inner()).snap.clone();
                 ControlResponse::new(true, "status", snap.clone(), None, snap.status_line)
             }
             ControlCommand::Ensure { timeout_secs } => {
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                if guard.phase == TunnelPhase::Connected { let snap = guard.clone(); return ControlResponse::new(true, "ensure", snap.clone(), None, snap.status_line); }
-                if guard.phase != TunnelPhase::Connecting {
-                    *guard = TunnelSnapshot { phase: TunnelPhase::Connecting, status_line: "正在建立校园网连接…".into(), ..TunnelSnapshot::default() };
+                if guard.snap.phase == TunnelPhase::Connected { let snap = guard.snap.clone(); return ControlResponse::new(true, "ensure", snap.clone(), None, snap.status_line); }
+                if guard.snap.phase != TunnelPhase::Connecting {
+                    guard.min_wait_gen = guard.last_gen;
+                    guard.snap = TunnelSnapshot { phase: TunnelPhase::Connecting, status_line: "正在建立校园网连接…".into(), ..TunnelSnapshot::default() };
                     let _ = self.actor.send(SessionCommand::Connect { resolve_domains: WorkbenchViewModel::new().in_tunnel_resolve_domains() });
                 }
                 self.wait_for_connected(guard, "ensure", timeout_secs)
             }
             ControlCommand::OpenSso { shortcut_id, timeout_secs, open_browser } => {
                 let Some((resolved_id, url)) = resolve_shortcut_target(&shortcut_id) else {
-                    let snap = self.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let snap = self.state.lock().unwrap_or_else(|e| e.into_inner()).snap.clone();
                     let mut r = ControlResponse::new(false, "open-sso", snap, Some("unknown_shortcut"), format!("unknown shortcut: {shortcut_id}"));
                     r.shortcut_id = Some(shortcut_id); return r;
                 };
@@ -248,37 +249,32 @@ impl ControlBroker {
                 if !ensured.ok { return ensured; }
                 if open_browser {
                     if let Err(err) = (self.url_opener)(&url) {
-                        ensured.ok = false;
-                        ensured.error_code = Some("open_failed".to_string());
-                        ensured.message = err;
-                        return ensured;
+                        ensured.ok = false; ensured.error_code = Some("open_failed".to_string()); ensured.message = err; return ensured;
                     }
                     ensured.message = format!("opened {url}");
-                } else {
-                    ensured.message.clone_from(&url);
-                }
-                ensured.target_url = Some(url);
-                ensured
+                } else { ensured.message.clone_from(&url); }
+                ensured.target_url = Some(url); ensured
             }
             ControlCommand::Repair { timeout_secs } => {
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                *guard = TunnelSnapshot { phase: TunnelPhase::Connecting, status_line: "正在自动修复校园网隧道…".into(), ..TunnelSnapshot::default() };
+                guard.min_wait_gen = guard.last_gen;
+                guard.snap = TunnelSnapshot { phase: TunnelPhase::Connecting, status_line: "正在自动修复校园网隧道…".into(), ..TunnelSnapshot::default() };
                 let _ = self.actor.send(SessionCommand::Repair); self.wait_for_connected(guard, "repair", timeout_secs)
             }
             ControlCommand::Disconnect => {
-                let _ = self.actor.send(SessionCommand::Disconnect);
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                *guard = TunnelSnapshot { status_line: "已断开校园网隧道".to_string(), ..TunnelSnapshot::default() };
-                let snap = guard.clone(); self.cv.notify_all();
+                if self.actor.send(SessionCommand::Disconnect) { guard.pending_disconnects += 1; }
+                guard.snap = TunnelSnapshot { status_line: "已断开校园网隧道".to_string(), ..TunnelSnapshot::default() };
+                let snap = guard.snap.clone(); self.cv.notify_all();
                 ControlResponse::new(true, "disconnect", snap.clone(), None, snap.status_line)
             }
             ControlCommand::Shortcuts => {
-                let snap = self.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let snap = self.state.lock().unwrap_or_else(|e| e.into_inner()).snap.clone();
                 let summary: Vec<String> = default_shortcuts().into_iter().map(|s| format!("{}:{}", s.id, s.url)).collect();
                 ControlResponse::new(true, "shortcuts", snap, None, summary.join(", "))
             }
             ControlCommand::Callback { raw_url } => {
-                let snap = self.state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let snap = self.state.lock().unwrap_or_else(|e| e.into_inner()).snap.clone();
                 let Some(valid) = validate_securelink_callback_url(&raw_url) else {
                     return ControlResponse::new(false, "callback", snap, Some("invalid_callback"), "invalid securelink callback URL".to_string());
                 };

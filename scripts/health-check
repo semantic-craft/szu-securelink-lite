@@ -171,7 +171,10 @@ def check_executor_daemon(*, status_report=None, status_error=None) -> dict:
         verdict["state"] = "stale"
         verdict["repair"] = "python3 scripts/install-executor --replace"
         return verdict
-    if verdict.get("launchd") != "loaded" and verdict.get("launchdError") is None:
+    if verdict.get("launchdError") is not None:
+        verdict["state"] = "unknown"
+        return verdict
+    if verdict.get("launchd") != "loaded":
         # Socket-activated: loaded is normal; anything else means launchd lost it.
         verdict["state"] = "stale"
         verdict["repair"] = "python3 scripts/install-executor --replace"

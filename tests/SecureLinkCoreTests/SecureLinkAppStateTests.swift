@@ -88,9 +88,11 @@ final class SecureLinkAppStateTests: XCTestCase {
         let hosts = ["EHALL.szu.edu.cn", "-bad.example.org", "bad..example.org", "h0.example.org"]
             + (0..<40).map { "h\($0).example.org" }
         let resources = hosts.map { BackendUrlResource(id: $0, name: $0, url: "https://\($0)/") }
+        let missing = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let domains = EngineLocator.buildResolveDomains(
             workbenchResources: resources,
-            shortcutsFallbackURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            shortcutsFallbackURL: missing,
+            workbenchStateURL: missing
         )
         XCTAssertEqual(domains, [
             "www1.szu.edu.cn", "authserver.szu.edu.cn", "ehall.szu.edu.cn", "cwpt.szu.edu.cn",
@@ -103,9 +105,17 @@ final class SecureLinkAppStateTests: XCTestCase {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let url = directory.appendingPathComponent("shortcuts.json")
+        let workbenchURL = directory.appendingPathComponent("workbench-state.json")
         let shortcut = try XCTUnwrap(CampusShortcuts.makeCustomShortcut(name: "Lab", url: "https://lab.example.org/"))
         CampusShortcuts.save([shortcut], to: url)
-        let domains = EngineLocator.buildResolveDomains(workbenchResources: [], shortcutsFallbackURL: url)
+        let stateJSON = #"{"custom_shortcuts":[{"id":"custom-1","name":"Law","url":"https://law.szu.edu.cn/"}]}"#
+        try stateJSON.write(to: workbenchURL, atomically: true, encoding: .utf8)
+        let domains = EngineLocator.buildResolveDomains(
+            workbenchResources: [],
+            shortcutsFallbackURL: url,
+            workbenchStateURL: workbenchURL
+        )
         XCTAssertTrue(domains.contains("lab.example.org"))
+        XCTAssertTrue(domains.contains("law.szu.edu.cn"))
     }
 }

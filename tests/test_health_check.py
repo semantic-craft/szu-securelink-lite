@@ -91,6 +91,25 @@ class HealthCheckTests(unittest.TestCase):
             ["/bin/launchctl", "print", f"system/{health.EXECUTOR_LABEL}"],
             capture_output=True, text=True, timeout=5)
 
+    def test_executor_launchd_timeout_reports_unknown_and_unhealthy(self):
+        report = {"services": {health.HELPER_LABEL: {"state": "loaded"}}}
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.multiple(health, HELPER_INSTALL_RECEIPT=Path(tmp), INSTALL_RECEIPTS=Path(tmp),
+                            immutable=Mock(return_value=True), sha256_file=Mock(return_value=None),
+                            check_engine_binary=Mock(return_value={"component": "engine-binary", "state": "healthy"}),
+                            check_cas_handler=Mock(return_value={"component": "cas-handler", "state": "healthy"})), \
+             patch.object(health.os.path, "isfile", return_value=True), \
+             patch.object(health.helper_status, "query", return_value=report), \
+             patch.object(health.subprocess, "run", side_effect=health.subprocess.TimeoutExpired("launchctl", 5)), \
+             patch.object(health.sys, "argv", ["health-check"]), redirect_stdout(StringIO()) as output:
+            self.assertEqual(health.main(), 1)
+            payload = json.loads(output.getvalue())
+            self.assertFalse(payload["healthy"])
+            self.assertIn("executor-daemon", payload["unhealthy"])
+            exec_comp = next(c for c in payload["components"] if c["component"] == "executor-daemon")
+            self.assertEqual(exec_comp["launchdError"], "TimeoutExpired")
+            self.assertEqual(exec_comp["state"], "unknown")
+
     def test_cas_handler_uses_default_bundle_identifier(self):
         for handler, state in (("local.szu.securelink.preview", "healthy"),
                                ("com.wangsu.securelink", "healthy"), ("org.example.other", "changed")):

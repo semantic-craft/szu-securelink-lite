@@ -397,3 +397,30 @@ fn worker_disconnect_completes_waiters_before_the_connection_deadline() {
         assert_eq!(ControlResponse::from_json_line(&response.to_json()).unwrap(), response);
     }
 }
+
+#[test]
+fn disconnect_followed_immediately_by_ensure_ignores_stale_disconnect_event() {
+    let (handle, rx) = TunnelHandle::channel();
+    let broker = ControlBroker::with_opener(handle, Arc::new(|_| Ok(())));
+    let disc = broker.handle_command(ControlCommand::Disconnect);
+    assert!(disc.ok);
+    assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), SessionCommand::Disconnect);
+
+    let client = broker.clone();
+    let waiter = thread::spawn(move || client.handle_command(ControlCommand::Ensure { timeout_secs: 5 }));
+    assert!(matches!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), SessionCommand::Connect { .. }));
+
+    // Stale Disconnected from the preceding Disconnect finishes after Ensure started waiting.
+    broker.ingest_event(&SessionEvent::Disconnected { generation: GenerationId(0), reason: "已断开校园网隧道".into() });
+    assert_eq!(broker.handle_command(ControlCommand::Status).snapshot.phase, TunnelPhase::Connecting);
+
+    // New Connect succeeds; Ensure must complete with Connected instead of stale Disconnected.
+    broker.ingest_event(&SessionEvent::ConnectingPhase { generation: GenerationId(2), phase: "connecting".into() });
+    broker.ingest_event(&SessionEvent::TunnelActive {
+        generation: GenerationId(2),
+        notice: EngineActiveNotice { interface: "utun5".into(), virtual_ipv4: "10.6.1.2".into(), dns_server: "192.168.247.6".into() },
+    });
+    let resp = waiter.join().unwrap();
+    assert!(resp.ok && resp.snapshot.connected);
+    assert_eq!(resp.snapshot.interface.as_deref(), Some("utun5"));
+}

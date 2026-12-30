@@ -59,7 +59,32 @@ enum EngineLocator {
         return unique.map { String(format: "%02x", $0) }.joined()
     }
 
-    static func buildResolveDomains(workbenchResources: [BackendUrlResource], shortcutsFallbackURL: URL) -> [String] {
+    static var defaultWorkbenchStateURL: URL {
+        let files = FileManager.default
+        let base = files.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? files.temporaryDirectory
+        return base.appendingPathComponent("szu-securelink/workbench-state.json")
+    }
+
+    static func customShortcutHosts(from workbenchStateURL: URL) -> [String] {
+        guard let data = try? Data(contentsOf: workbenchStateURL),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let items = root["custom_shortcuts"] as? [[String: Any]] else {
+            return []
+        }
+        return items.compactMap { item in
+            guard let raw = item["url"] as? String,
+                  let host = URL(string: raw)?.host?.lowercased(),
+                  !host.isEmpty else { return nil }
+            return host
+        }
+    }
+
+    static func buildResolveDomains(
+        workbenchResources: [BackendUrlResource],
+        shortcutsFallbackURL: URL,
+        workbenchStateURL: URL = defaultWorkbenchStateURL
+    ) -> [String] {
         let redirectChain = [
             "www1.szu.edu.cn", "authserver.szu.edu.cn", "ehall.szu.edu.cn", "cwpt.szu.edu.cn",
             "oa.szu.edu.cn", "www.lib.szu.edu.cn", "idp.szu.edu.cn",
@@ -67,6 +92,7 @@ enum EngineLocator {
         ]
         let shortcuts = CampusShortcuts.load(from: shortcutsFallbackURL)
         let hosts = redirectChain + BackendResources.extractHosts(from: workbenchResources)
+            + customShortcutHosts(from: workbenchStateURL)
             + CampusShortcuts.extractHosts(from: shortcuts)
         var seen = Set<String>()
         var domains: [String] = []
