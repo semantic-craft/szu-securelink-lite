@@ -190,6 +190,26 @@ class HealthCheckTests(unittest.TestCase):
         verdict = self._engine_check_with_staged(staged_hash="aaaa", cdhash="aaaa")
         self.assertEqual(verdict["state"], "healthy")
 
+    def test_missing_engine_dylib_is_broken(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            files = {}
+            for name, suffix in STAGED_FILES:
+                path = Path(tmp) / (name + suffix)
+                path.write_text("aaaa\n" if name == "engine-cdhash" else "x\n")
+                files[name] = str(path)
+            missing_lib = str(Path(tmp) / "missing-libssl.3.dylib")
+            with patch.dict(health.EXECUTOR_STAGED, files), \
+                 patch.object(health, "ENGINE_BINARY") as binary, \
+                 patch.object(health.subprocess, "run", side_effect=[
+                     Mock(stdout="Identifier=local.szu.securelink.executor-engine\nCDHash=aaaa", stderr="", returncode=0),
+                     Mock(stdout=f"/bin/engine:\n\t{missing_lib} (compatibility version 3.0.0)\n", stderr="", returncode=0),
+                 ]):
+                binary.is_file.return_value = True
+                verdict = health.check_engine_binary()
+        self.assertEqual(verdict["state"], "broken")
+        self.assertEqual(verdict["missingLibraries"], [missing_lib])
+        self.assertIn("openssl@3", verdict["repair"])
+
     def test_missing_engine_is_missing_with_build_repair(self):
         with tempfile.TemporaryDirectory() as tmp:
             override = str(Path(tmp) / "missing-engine")

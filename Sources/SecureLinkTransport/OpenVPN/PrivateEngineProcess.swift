@@ -53,13 +53,21 @@ final class PrivateEngineProcess: @unchecked Sendable {
         do { try process.run() }
         catch { lock.unlock(); throw OpenVPNEvaluationError.unavailable }
         lock.unlock()
+        let stderrGroup = DispatchGroup()
         if let errorPipe, let onStderrLine {
             let errHandle = errorPipe.fileHandleForReading
+            stderrGroup.enter()
             DispatchQueue.global().async {
+                defer { stderrGroup.leave() }
                 var buffer = Data()
                 while true {
-                    let chunk = errHandle.availableData
-                    if chunk.isEmpty { break }
+                    let chunk: Data
+                    do {
+                        guard let next = try errHandle.read(upToCount: 4096), !next.isEmpty else { break }
+                        chunk = next
+                    } catch {
+                        break
+                    }
                     buffer.append(chunk)
                     while let newline = buffer.firstIndex(of: 0x0A) {
                         let lineData = buffer.subdata(in: 0..<newline)
@@ -71,6 +79,11 @@ final class PrivateEngineProcess: @unchecked Sendable {
                     }
                     if buffer.count > 16384 { buffer.removeAll() }
                 }
+                if !buffer.isEmpty,
+                   let line = String(data: buffer, encoding: .utf8)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines), !line.isEmpty {
+                    onStderrLine(line)
+                }
             }
         }
         let deadline = DispatchWorkItem { [self] in stop(timeout: true) }
@@ -79,9 +92,10 @@ final class PrivateEngineProcess: @unchecked Sendable {
             deadline.cancel()
             try? incoming.fileHandleForWriting.close()
             try? outgoing.fileHandleForReading.close()
-            try? errorPipe?.fileHandleForReading.close()
             stop()
             process.waitUntilExit()
+            _ = stderrGroup.wait(timeout: .now() + 0.5)
+            try? errorPipe?.fileHandleForReading.close()
         }
         do {
             try incoming.fileHandleForWriting.write(contentsOf: input)
@@ -92,6 +106,7 @@ final class PrivateEngineProcess: @unchecked Sendable {
                 output.append(bytes)
             }
             process.waitUntilExit()
+            _ = stderrGroup.wait(timeout: .now() + 0.5)
             lock.lock(); let expired = timedOut; let cancelled = stopped; lock.unlock()
             if expired { throw OpenVPNEvaluationError.timedOut }
             if cancelled { throw CancellationError() }

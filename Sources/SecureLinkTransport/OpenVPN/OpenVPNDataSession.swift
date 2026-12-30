@@ -109,6 +109,9 @@ public enum OpenVPNDataSession {
              "engine: transaction phase=cleanup":
             return line
         default:
+            if line.contains("Library not loaded:") && (line.hasPrefix("dyld[") || line.hasPrefix("Library not loaded:")) {
+                return "dyld: library not loaded"
+            }
             return line.wholeMatch(of: /engine: push update (?:[0-9]|[1-5][0-9]|6[0-4]) routes sent=[01]/) == nil ? nil : line
         }
     }
@@ -116,6 +119,9 @@ public enum OpenVPNDataSession {
     public static func classifyFailure(receipt: Receipt?, error: Error?, lastEngineDiagnostic: String?) -> FailureDiagnostic {
         // The engine reports a missing ready marker as a generic transaction failure.
         let diagnostic = lastEngineDiagnostic.flatMap(extractSafeEngineDiagnostic) ?? ""
+        if diagnostic == "dyld: library not loaded" {
+            return .init(code: "engine_dylib_missing", summary: "数据引擎缺少动态库依赖（如 Homebrew openssl@3 / lz4），请运行 scripts/health-check 修复")
+        }
         if receipt?.phase == "connect-failed" || diagnostic.hasPrefix("engine: executor connect failed:")
             || diagnostic == "engine: transaction phase=connect-failed" {
             return .init(code: "executor_unavailable", summary: "特权执行器无响应（可能存在残留进程），请点击「自动修复」或重装执行器")

@@ -429,4 +429,13 @@ final class OpenVPNDataSessionTests: XCTestCase {
         )
         XCTAssertEqual(stuck.calls, 4)
     }
+
+    func testDyldMissingLibraryIsClassifiedWithoutCrashingOrLeakingPaths() {
+        let raw = "dyld[43123]: Library not loaded: /opt/homebrew/opt/openssl@3/lib/libssl.3.dylib"
+        XCTAssertEqual(OpenVPNDataSession.extractSafeEngineDiagnostic(raw), "dyld: library not loaded")
+        let failure = OpenVPNDataSession.classifyFailure(receipt: nil, error: OpenVPNEvaluationError.invalidReceipt,
+                                                         lastEngineDiagnostic: raw)
+        XCTAssertEqual(failure.code, "engine_dylib_missing")
+        XCTAssertFalse(failure.summary.contains("/opt/homebrew"))
+    }
 }

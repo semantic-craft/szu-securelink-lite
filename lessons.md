@@ -31,7 +31,18 @@
 - 修复与证据：[`native/network-helper/plan_ops.hpp`](native/network-helper/plan_ops.hpp) 与 [`scripts/network_plan.py`](scripts/network_plan.py) 在静态路由展开阶段过滤已由 DNS 主机路由覆盖的 CIDR；[`native/network-helper/executor_main.mm`](native/network-helper/executor_main.mm) 加入 launchd 15 秒 `poll` 空闲退出与匹配 `/var/log/szu-executor.log` inode 的安全截断；[`Sources/SecureLinkTransport/OpenVPN/OpenVPNDataSession.swift`](Sources/SecureLinkTransport/OpenVPN/OpenVPNDataSession.swift) 与 [`src/tunnel_actor.rs`](src/tunnel_actor.rs) 打通结构化 `FAILURE:` 分类、15 秒探活与唤醒重校、以及续期后 `WorkerActivated` 状态同步；[`scripts/health-check`](scripts/health-check) 复用单次查询并改用 `LSCopyDefaultHandlerForURLScheme`（耗时降至 0.16s）。离线测试矩阵全部通过；已安装的系统级 `/Library/PrivilegedHelperTools/local.szu.securelink.helper-executor` 需用户授权替换生效，真实校园网实机建连待用户环境复测。
 - 正确做法（Done right）：差分测试（`tests/test_plan_ops.py` + `tunnel_transaction_test.mm`）校验静态路由与 DNS 路由互不抢占键位；`ControlBroker` 对齐连接代数防止旧断开事件提前中止新 `ensure`；`health-check` 遇 `launchctl` 超时须判 `unknown` 而非 `healthy`。
 - 验证点：运行 `./scripts/check`、`deslop-please`、`python3 scripts/health-check`。
-- 复发记录：Seen 1x（2026-12-30，`ec58644f` 会话排障取证 `/var/log/szu-executor.log` 与 `/var/log/szu-executor-journal.json`）。
+- 复发记录：Seen 1x（2026-12-30，`ec58644f` 会话排障取证 `/var/log/szu-executor.log` 与 `/var/log/szu-executor-journal.json`；2026-12-30 16:15 实机连断验收 `applied=147 removed=147 issues=0`，`utun14` 与 `szu.edu.cn` 补充 DNS 完整回滚且 15 秒空闲自动退出）。
+
+### 子进程 stderr 读取严禁混用非抛出 `FileHandle.availableData` 与并发 `close()`，健康检查须校验引擎动态库依赖
+
+**`PrivateEngineProcess` 读取子进程 `stderr` 必须使用可抛出 `read(upToCount:)` 并等 `DispatchGroup` 排空后再关闭句柄；`scripts/health-check` 检查 `executor-engine` 时必须同时跑 `otool -L` 校验非系统动态库存在。**
+
+- 标签：#崩溃 #依赖 #健康检查
+- 起因与后果：2026-12-11 Homebrew 将 `openssl` 升级为 `openssl@4` 并移除 `openssl@3`，导致已签名固定的 `executor-engine` 启动即因缺少 `/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib` 触发 `dyld` `SIGABRT`；同时 [`PrivateEngineProcess.swift`](Sources/SecureLinkTransport/OpenVPN/PrivateEngineProcess.swift) 后台线程调用 ObjC `availableData` 与 `defer` 中的 `close()` 竞态抛出未捕获 `NSFileHandleOperationException`，导致 Worker 崩溃且来不及输出结构化 `FAILURE:`；旧版 `scripts/health-check` 仅查 `codesign` 未查 `otool -L`，误报 `engine-binary: healthy`。
+- 修复与证据：[`PrivateEngineProcess.swift`](Sources/SecureLinkTransport/OpenVPN/PrivateEngineProcess.swift) 改为 `read(upToCount: 4096)` + `DispatchGroup` 等待排空后关闭；[`OpenVPNDataSession.swift`](Sources/SecureLinkTransport/OpenVPN/OpenVPNDataSession.swift) 将 `dyld` 缺库识别为固定安全诊断 `engine_dylib_missing`；[`scripts/health-check`](scripts/health-check) 增加 `otool -L` 动态库存在性检查。补装 keg-only `openssl@3` 后 `executor-engine --self-test` 通过，实机连断验收 `utun14` 成功（`network_ok: true`，`applied=147 removed=147 issues=0`）。
+- 正确做法（Done right）：Foundation 管道读取统一使用 Swift 抛出式 `read(upToCount:)` 并在 `waitUntilExit()` 后汇合读取线程；凡健康检查涵盖原生二进制均需校验其非系统动态库路径。
+- 验证点：运行 `python3 -m unittest tests/test_health_check.py` 与 `swift test --filter OpenVPNDataSessionTests`。
+- 复发记录：Seen 1x（2026-12-30 16:10 实机验收暴露，见 `~/Library/Logs/DiagnosticReports/executor-engine-2026-12-30-161028.ips` 与 `szu-securelink-diagnostic-2026-12-30-161028.000.ips`）。
 
 ### 隧道状态同步必须以真实 `utun` 接口为准，严禁在路由装填窗口内用短超时看门狗杀进程或用乐观代数丢弃激活事件
 

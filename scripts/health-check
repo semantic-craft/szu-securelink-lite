@@ -208,6 +208,18 @@ def check_engine_binary() -> dict:
         verdict["state"] = "stale"
         verdict["repair"] = "python3 scripts/build-executor && python3 scripts/install-executor --replace"
         return verdict
+    otool = subprocess.run(["/usr/bin/otool", "-L", str(binary)],
+                           capture_output=True, text=True, timeout=15)
+    missing_libs = []
+    for line in otool.stdout.splitlines()[1:]:
+        lib = line.strip().split(" (", 1)[0]
+        if lib.startswith("/") and not lib.startswith(("/System/", "/usr/lib/")) and not os.path.exists(lib):
+            missing_libs.append(lib)
+    if missing_libs:
+        verdict["state"] = "broken"
+        verdict["missingLibraries"] = missing_libs
+        verdict["repair"] = "brew install openssl@3 lz4"
+        return verdict
     staged_path = EXECUTOR_STAGED["engine-cdhash"]
     staged = None
     try:
