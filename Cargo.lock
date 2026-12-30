@@ -953,14 +953,14 @@ dependencies = [
 
 [[package]]
 name = "szu-host-macos"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "szu-securelink-rs"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "serde_json",
  "szu-host-macos",

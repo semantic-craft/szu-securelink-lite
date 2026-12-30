@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 /// GitHub repository slug (`owner/repo`) hosting public releases.
 pub const GITHUB_REPO_SLUG: &str = "semantic-craft/szu-securelink-lite";
 /// Monotonic bundle build number displayed alongside [`APP_VERSION`].
-pub const APP_BUILD_NUMBER: &str = "5";
+pub const APP_BUILD_NUMBER: &str = "6";
 /// Supported target architecture label shown on the Version & Updates page.
 pub const APP_ARCH_LABEL: &str = "macOS arm64 (Apple Silicon)";
 /// Short Apple Developer ID signing team label shown on the Version & Updates page.
@@ -23,6 +23,10 @@ pub const SIGNING_IDENTITY_SHORT: &str = "Apple Developer ID";
 
 fn builtin_changelog(en: bool) -> Vec<Value> {
     let entries = [
+        ("0.2.5", "v0.2.5", "2026-12-30",
+         if en { "Zero-Drift Teardown, Modular AppKit UI & Diagnostics View" } else { "零漂移回滚、模块化 AppKit 界面与可视化网络诊断" },
+         if en { "Fixed DNS/static route drift and 15s idle executor exit, removed legacy SwiftUI, added persistent workbench pins/custom shortcuts with native Add sheet, inline Network Diagnostics view, tri-state menu bar icon, and structured failure reporting." }
+         else { "根除静态路由与 DNS 键位重叠导致的回滚漂移并实现执行器 15 秒空闲退出，移除旧版 SwiftUI，新增工作台固定槽位与自定义入口持久化、原生「网络诊断」视图、三态菜单栏图标、实时搜索自动展开与结构化失败透传。" }),
         ("0.2.4", "v0.2.4", "2026-11-30",
          if en { "10.6/15 Auto-Renewal, Campus Diagnose & Stdio MCP" } else { "10.6/15 自动续期、网络诊断与原生 MCP" },
          if en { "Supported SZU 10.6.0.0/15 tunnel pool with seamless 560s renewal teardown wait, added `diagnose --json`, `szu-lwxt`, `open-sso --no-open`, global CLI installer, and zero-dependency stdio MCP." }
