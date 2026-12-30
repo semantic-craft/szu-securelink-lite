@@ -199,6 +199,28 @@ class PlanOpsDifferentialTests(unittest.TestCase):
             plan.static_route_operations(base, wrong, ("10.30.0.0/16",))
         self.assertEqual(str(raised.exception), "invalid-interface-lease")
 
+    def test_static_routes_preserve_dns_ownership_and_clean_up_once(self):
+        routes = ("10.30.0.53/32", "198.51.100.0/24", "198.51.100.0/24")
+        static_file = Path(self.temp.name) / "overlap.json"
+        static_file.write_text(json.dumps({"staticRoutes": routes}))
+        base = python_plan()
+        static = plan.static_route_operations(base, LEASE, routes)
+        self.assertEqual(self.cpp(["static-route-operations", str(static_file)]),
+                         "".join(f"{op.kind}|{op.key}|{op.value}\n" for op in static))
+        self.assertEqual([op.key for op in static], ["route:198.51.100.0/24"])
+
+        journal = plan.Journal(base, LEASE)
+        journal.expected += static
+        current = {}
+        for index, op in enumerate(journal.expected):
+            current[op.key] = op
+            journal.record(index, outcome="created", before=None, after=op)
+        self.assertEqual(json.loads(current["route:10.30.0.53/32"].value)["origin"],
+                         "vendor-dns-host-route")
+        removals, issues = journal.cleanup(current, LEASE)
+        self.assertEqual(issues, ())
+        self.assertEqual(removals, journal.expected[::-1])
+
     def test_push_operations_strings_match_exactly(self):
         # Push deltas carry only pushed-prefix route ops with origin ctrl-push;
         # the delta capture's address fields never produce owned-interface ops.

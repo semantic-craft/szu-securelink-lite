@@ -7,7 +7,9 @@
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
 #import <launch.h>
+#import <poll.h>
 #import <sys/stat.h>
+#import <unistd.h>
 #import <cstdio>
 #import <cstdlib>
 #import <cstring>
@@ -171,6 +173,12 @@ std::optional<std::string> read_trimmed(const std::string &path) {
 
 int main(int argc, char **argv) {
     setvbuf(stderr, nullptr, _IONBF, 0);  // launchd redirects stderr to a file
+    struct stat log_stat{};
+    if (::fstat(STDERR_FILENO, &log_stat) == 0 && S_ISREG(log_stat.st_mode) &&
+        log_stat.st_size > 1024 * 1024 && ::ftruncate(STDERR_FILENO, 0) == 0 &&
+        ::lseek(STDERR_FILENO, 0, SEEK_SET) == 0) {
+        std::fputs("executor: log truncated (>1 MiB)\n", stderr);
+    }
     ::signal(SIGPIPE, SIG_IGN);  // engine may drop first; marker write reports EPIPE
     const auto allowed_uid_text = arg_value(argc, argv, "--allowed-uid");
     const auto cdhash_file = arg_value(argc, argv, "--engine-cdhash-file");
@@ -248,6 +256,14 @@ int main(int argc, char **argv) {
     }
 
     while (true) {
+        if (!standalone_path.has_value()) {
+            // An activation can race a disconnect. Leave the idle listener with launchd.
+            pollfd pfd{listen_fd, POLLIN, 0};
+            const int ready = ::poll(&pfd, 1, 15000);
+            if (ready < 0 && errno == EINTR) continue;
+            if (ready == 0) return 0;
+            if (ready < 0 || !(pfd.revents & POLLIN)) return 1;
+        }
         const int connection = ::accept(listen_fd, nullptr, nullptr);
         if (connection < 0) {
             if (errno == EINTR) continue;

@@ -85,6 +85,76 @@ public enum OpenVPNDataSession {
         return ActiveState(interface: iface, virtualIPv4: virtualIP)
     }
 
+    public struct FailureDiagnostic: Equatable, Sendable {
+        public let code: String
+        public let summary: String
+
+        public static let configurationFailed = Self(code: "config_failed", summary: "拉取校园网零信任配置失败")
+    }
+
+    /// Match complete engine messages so a known prefix cannot carry arbitrary stderr.
+    public static func extractSafeEngineDiagnostic(_ line: String) -> String? {
+        switch line {
+        case "engine: executor connect failed: no ready marker",
+             "engine: executor connect failed: bad ready marker",
+             "engine: executor connect failed: socket",
+             "engine: executor connect failed: socket-path",
+             "engine: executor connect failed: connect:Connection refused",
+             "engine: executor connect failed: connect:No such file or directory",
+             "engine: executor connect failed: connect:Permission denied",
+             "engine: transaction phase=connect-failed",
+             "engine: transaction phase=rejected",
+             "engine: transaction phase=rejected-peer",
+             "engine: transaction phase=rejected-fd",
+             "engine: transaction phase=cleanup":
+            return line
+        default:
+            return line.wholeMatch(of: /engine: push update (?:[0-9]|[1-5][0-9]|6[0-4]) routes sent=[01]/) == nil ? nil : line
+        }
+    }
+
+    public static func classifyFailure(receipt: Receipt?, error: Error?, lastEngineDiagnostic: String?) -> FailureDiagnostic {
+        // The engine reports a missing ready marker as a generic transaction failure.
+        let diagnostic = lastEngineDiagnostic.flatMap(extractSafeEngineDiagnostic) ?? ""
+        if receipt?.phase == "connect-failed" || diagnostic.hasPrefix("engine: executor connect failed:")
+            || diagnostic == "engine: transaction phase=connect-failed" {
+            return .init(code: "executor_unavailable", summary: "特权执行器无响应（可能存在残留进程），请点击「自动修复」或重装执行器")
+        }
+        if receipt?.reason == "transaction-failed" || diagnostic.hasPrefix("engine: transaction phase=rejected")
+            || ["rejected-peer", "rejected", "rejected-fd"].contains(receipt?.phase) {
+            return .init(code: "executor_rejected", summary: "特权执行器拒绝了隧道事务（签名或组件漂移），请运行健康检查或自动修复")
+        }
+        switch receipt?.reason {
+        case "capture-incomplete":
+            return .init(code: "plan_capture_incomplete", summary: "网关未返回完整隧道网络配置，请重试或检查当前网络")
+        case "control-policy-rejected":
+            return .init(code: "policy_rejected", summary: "校内控制策略校验未通过")
+        case "profile-rejected", "credentials-rejected":
+            return .init(code: "auth_profile_rejected", summary: "隧道凭据或配置模板被拒绝，请重新登录深大 CAS")
+        case "data-session-ended" where receipt?.ran == true && receipt?.verified == false:
+            return .init(code: "ping_unverified", summary: "隧道已建立但校内 DNS 探活未收到回应，请检查代理或路由冲突")
+        case "connection-ended":
+            return .init(code: "gateway_disconnected", summary: "校园网网关中断了本次隧道连接")
+        default:
+            break
+        }
+        if let error = error as? BackendHandshakePreparationError {
+            return .init(code: "handshake_prep_failed", summary: "隧道握手参数校验未通过（\(error)）")
+        }
+        let evaluationError = error as? OpenVPNEvaluationError
+        if receipt?.reason == "deadline" || evaluationError == .timedOut {
+            return .init(code: "tunnel_timeout", summary: "校园网隧道握手超时，请检查外网连通性或 Surge 旁路规则")
+        }
+        switch evaluationError {
+        case .unavailable:
+            return .init(code: "engine_unavailable", summary: "无法启动隧道数据引擎（executor-engine）")
+        case .invalidReceipt:
+            return .init(code: "invalid_receipt", summary: "数据引擎返回了异常回执")
+        default:
+            return .init(code: "tunnel_unverified", summary: "零信任隧道未能完成验证")
+        }
+    }
+
     static let allowedReasons: Set<String> = ["data-session-verified", "data-session-ended",
         "unexpected-connected", "connection-ended", "deadline", "transaction-failed",
         "capture-incomplete", "control-policy-rejected", "profile-rejected",
@@ -100,7 +170,8 @@ public enum OpenVPNDataSession {
                                digServer: String? = nil, digName: String? = nil,
                                resolveDomains: [String] = [],
                                onActive: (@Sendable (ActiveState) -> Void)? = nil,
-                               onStopHandle: (@Sendable (@escaping @Sendable () -> Void) -> Void)? = nil) async throws -> Receipt {
+                               onStopHandle: (@Sendable (@escaping @Sendable () -> Void) -> Void)? = nil,
+                               onDiagnosticLine: (@Sendable (String) -> Void)? = nil) async throws -> Receipt {
         guard !socket.isEmpty, socket.utf8.count <= 100,
               socket.rangeOfCharacter(from: .controlCharacters) == nil,
               (1...560_000).contains(holdMs), (1...10).contains(pingCount),
@@ -135,10 +206,12 @@ public enum OpenVPNDataSession {
         }
         let arguments = builtArguments
         let stderrCallback: (@Sendable (String) -> Void)?
-        if let onActive {
+        if onActive != nil || onDiagnosticLine != nil {
             stderrCallback = { line in
                 if let active = Self.parseActiveLine(line) {
-                    onActive(active)
+                    onActive?(active)
+                } else if let onDiagnosticLine, let diagnostic = Self.extractSafeEngineDiagnostic(line) {
+                    onDiagnosticLine(diagnostic)
                 }
             }
         } else {
@@ -295,9 +368,17 @@ public enum OpenVPNDataSession {
     }
 
     public static func defaultExecutorRunningProbe() -> Bool {
+        processRunning(matching: "/Library/PrivilegedHelperTools/local.szu.securelink.helper-executor")
+    }
+
+    public static func defaultActiveEngineProbe() -> Bool {
+        processRunning(matching: "executor-engine --data-session")
+    }
+
+    private static func processRunning(matching pattern: String) -> Bool {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
-        process.arguments = ["-f", "/Library/PrivilegedHelperTools/local.szu.securelink.helper-executor"]
+        process.arguments = ["-f", pattern]
         process.standardOutput = Pipe()
         process.standardError = Pipe()
         do {
@@ -309,20 +390,38 @@ public enum OpenVPNDataSession {
         }
     }
 
+    public static func waitForInitialConnectTeardown(
+        isEngineRunning: @escaping @Sendable () -> Bool = defaultActiveEngineProbe,
+        sleep: @Sendable (UInt64) async throws -> Void = { try await Task.sleep(nanoseconds: $0) }
+    ) async throws {
+        try await pollUntilExit(isRunning: isEngineRunning, pollIntervalNanoseconds: 250_000_000,
+                                maxPolls: 4, sleep: sleep)
+    }
+
     public static func waitForExecutorTeardown(
         isExecutorRunning: @escaping @Sendable () -> Bool = defaultExecutorRunningProbe,
         pollIntervalNanoseconds: UInt64 = 500_000_000,
         maxPolls: Int = 40,
         settleNanoseconds: UInt64 = 1_500_000_000
     ) async throws {
-        for _ in 0..<max(1, maxPolls) {
-            try Task.checkCancellation()
-            let running = await Task.detached(priority: .utility) { isExecutorRunning() }.value
-            if !running { break }
-            try await Task.sleep(nanoseconds: pollIntervalNanoseconds)
+        try await pollUntilExit(isRunning: isExecutorRunning, pollIntervalNanoseconds: pollIntervalNanoseconds,
+                                maxPolls: maxPolls) { interval in
+            try await Task.sleep(nanoseconds: interval)
         }
         if settleNanoseconds > 0 {
             try await Task.sleep(nanoseconds: settleNanoseconds)
+        }
+    }
+
+    private static func pollUntilExit(
+        isRunning: @escaping @Sendable () -> Bool, pollIntervalNanoseconds: UInt64, maxPolls: Int,
+        sleep: @Sendable (UInt64) async throws -> Void
+    ) async throws {
+        for _ in 0..<max(1, maxPolls) {
+            try Task.checkCancellation()
+            let running = await Task.detached(priority: .utility) { isRunning() }.value
+            if !running { return }
+            try await sleep(pollIntervalNanoseconds)
         }
     }
 }

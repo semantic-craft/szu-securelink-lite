@@ -359,3 +359,41 @@ fn gui_binary_exits_cleanly_when_instance_lock_is_held() {
         .expect("second GUI process did not exit within 5s while lock was held");
     assert!(status.success(), "expected exit status 0, got {status}");
 }
+
+#[test]
+fn worker_disconnect_completes_waiters_before_the_connection_deadline() {
+    let (handle, rx) = TunnelHandle::channel();
+    let broker = ControlBroker::with_opener(handle, Arc::new(|_| panic!("failed SSO must not open")));
+    let timeout_secs = 55;
+    let open_sso = ControlCommand::OpenSso { shortcut_id: "library".into(), timeout_secs, open_browser: true };
+    for (index, (command, structured)) in [
+        (ControlCommand::Ensure { timeout_secs }, true),
+        (ControlCommand::Repair { timeout_secs }, true),
+        (open_sso, true),
+        (ControlCommand::Ensure { timeout_secs }, false),
+    ].into_iter().enumerate() {
+        let client = broker.clone();
+        let (tx, result) = std::sync::mpsc::channel();
+        let waiter = thread::spawn(move || tx.send(client.handle_command(command)).unwrap());
+        let issued = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(issued, SessionCommand::Connect { .. } | SessionCommand::Repair));
+        let generation = GenerationId(index as u64 + 1);
+        if structured {
+            broker.ingest_event(&SessionEvent::FailureDiagnostic {
+                generation, code: "route_failed".into(), message: "路由配置失败".into(),
+            });
+            let status = broker.handle_command(ControlCommand::Status);
+            assert_eq!(status.snapshot.detail.as_deref(), Some("路由配置失败"));
+            assert_eq!(status.snapshot.status_line, "路由配置失败");
+        }
+        broker.ingest_event(&SessionEvent::Disconnected { generation, reason: "worker ended".into() });
+        let response = result.recv_timeout(Duration::from_secs(5)).expect("still waiting after disconnect");
+        waiter.join().unwrap();
+        assert!(!response.ok);
+        assert_eq!(response.snapshot.phase, TunnelPhase::Disconnected);
+        assert_eq!(response.error_code.as_deref(), Some(if structured { "route_failed" } else { "disconnected" }));
+        assert_eq!(response.message, if structured { "路由配置失败" } else { "worker ended" });
+        assert_eq!(response.snapshot.last_error_code.as_deref(), structured.then_some("route_failed"));
+        assert_eq!(ControlResponse::from_json_line(&response.to_json()).unwrap(), response);
+    }
+}

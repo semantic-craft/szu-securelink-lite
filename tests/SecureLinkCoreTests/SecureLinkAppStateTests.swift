@@ -8,6 +8,24 @@ import XCTest
 
 @MainActor
 final class SecureLinkAppStateTests: XCTestCase {
+    func testSessionEndReportsFailureBeforeDisconnectAndKeepsCauseInDetail() {
+        let session = SessionModel(headlessWorkerMode: true)
+        var lines: [String] = []
+        session.reportSessionEnd(accepted: true, logout: "accepted", failure: .configurationFailed) {
+            lines.append($0)
+        }
+        XCTAssertTrue(session.detail.contains("拉取校园网零信任配置失败"))
+        XCTAssertEqual(lines, [
+            "FAILURE: config_failed 拉取校园网零信任配置失败",
+            "DISCONNECTED: \(session.detail)"
+        ])
+
+        lines.removeAll()
+        session.reportSessionEnd(accepted: true, logout: "accepted", failure: nil) { lines.append($0) }
+        XCTAssertEqual(lines, ["DISCONNECTED: \(session.detail)"])
+        XCTAssertTrue(session.detail.contains("零信任隧道已验证"))
+    }
+
     func testMenuBarStatusIconStaticIdentityAndTemplateContract() {
         let firstConnected = MenuBarStatusIcon.image(connected: true)
         let secondConnected = MenuBarStatusIcon.image(connected: true)

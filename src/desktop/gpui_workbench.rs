@@ -5,12 +5,12 @@
 
 #![forbid(unsafe_code)]
 
+use crate::session::{TunnelFailure, UpdateCheckResult};
 use crate::shortcuts::{CampusShortcut, ShortcutCategory, default_shortcuts, extract_hosts, valid_url};
 use crate::sparkle::{SparkleAppcastItem, SparkleConfig, SparkleUpdateState, is_newer_version};
 pub use super::preferences::{UiLocale, UiScheme};
 use super::preferences::{AppPreferences, ShellPresence, set_launch_at_login};
 use super::version_state::{VersionPageState, format_update_status_line};
-use crate::session::UpdateCheckResult;
 pub use crate::updates::github::APP_VERSION;
 
 /// Official Chinese display name for the SZU SecureLink desktop client.
@@ -66,6 +66,9 @@ pub enum WorkbenchRoute {
 pub struct WorkbenchViewModel {
     pub org: String,
     pub status: ConnectionStatus,
+    pub last_error: Option<TunnelFailure>,
+    pub diagnostics_json: Option<String>,
+    pub diagnostics_running: bool,
     pub shortcuts: Vec<CampusShortcut>,
     pub search_query: String,
     pub route: WorkbenchRoute,
@@ -101,6 +104,9 @@ impl WorkbenchViewModel {
         let mut vm = Self {
             org: "szu".to_string(),
             status: ConnectionStatus::Disconnected,
+            last_error: None,
+            diagnostics_json: None,
+            diagnostics_running: false,
             shortcuts: default_shortcuts(),
             search_query: String::new(),
             route: WorkbenchRoute::Workbench,
@@ -252,6 +258,7 @@ impl WorkbenchViewModel {
 
     /// Transitions the workbench to an active `utun` connected state and drains any queued shortcut.
     pub fn set_connected(&mut self, interface: &str, virtual_ipv4: &str) {
+        self.last_error = None;
         self.status = ConnectionStatus::Connected { interface: interface.to_string(), virtual_ipv4: virtual_ipv4.to_string(), dns_server: "192.168.247.6".to_string() };
         if let Some(pending_id) = self.pending_open_shortcut_id.take()
             && let Some(item) = self.shortcuts.iter().find(|s| s.id == pending_id)
@@ -267,6 +274,9 @@ impl WorkbenchViewModel {
         match &self.status {
             ConnectionStatus::Connected { .. } => { self.last_opened_url = Some(url.clone()); Some(ShortcutLaunchOutcome::OpenedImmediately(url)) }
             ConnectionStatus::Disconnected | ConnectionStatus::Connecting { .. } => {
+                if self.status == ConnectionStatus::Disconnected {
+                    self.last_error = None;
+                }
                 self.pending_open_shortcut_id = Some(id.to_string());
                 let phase = if self.locale == UiLocale::EnUs { format!("Connecting campus network, will open \"{name}\" automatically…") } else { format!("正在为您连接校园网，连上后自动打开「{name}」…") };
                 self.status = ConnectionStatus::Connecting { phase };

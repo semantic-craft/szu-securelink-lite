@@ -44,7 +44,7 @@ fn build_status_snapshot(win: &WorkbenchWindow, en: bool) -> Value {
     } else {
         "采用深大 CAS 统一身份预认证与独立 utun 零信任隧道，自动装载 133 条校内路由与内网 DNS 192.168.247.6，不劫持校外公网流量。"
     };
-    match &win.vm.status {
+    let mut status = match &win.vm.status {
         ConnectionStatus::Disconnected => {
             let r = format_route_count(133, en).unwrap_or_default();
             json!({
@@ -71,7 +71,13 @@ fn build_status_snapshot(win: &WorkbenchWindow, en: bool) -> Value {
                 "interface": interface, "virtual_ipv4": virtual_ipv4, "dns_server": dns_server,
             })
         }
+    };
+    status["last_error"] = win.vm.last_error.as_ref()
+        .map_or(Value::Null, |e| json!({"code": e.code, "message": e.message}));
+    if win.vm.status == ConnectionStatus::Disconnected && let Some(err) = &win.vm.last_error {
+        status["inline_detail"] = json!(err.message);
     }
+    status
 }
 
 fn build_settings_rows(win: &WorkbenchWindow, en: bool) -> Value {
@@ -168,6 +174,8 @@ pub fn build_native_snapshot(win: &WorkbenchWindow) -> Value {
             "可在右上角 macOS 菜单栏固定 4 个最常用的校内服务槽位，点击右侧服务行的「固定」即可轮换槽位。"
         },
         "status": build_status_snapshot(win, en),
+        "diagnostics_running": vm.diagnostics_running,
+        "diagnostics": vm.diagnostics_json.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok()),
         "version_page": build_version_page_snapshot(vm, en),
         "menu_bar_pins": pins, "categories": categories, "settings_rows": build_settings_rows(win, en),
     })
@@ -189,6 +197,12 @@ pub fn dispatch_window_request(win: &mut WorkbenchWindow, request_bytes: &[u8]) 
 
     match op {
         "snapshot" => {}
+        "system_did_wake" => { win.actor.send(SessionCommand::SystemDidWake); }
+        "run_diagnostics" => {
+            if !win.vm.diagnostics_running {
+                win.vm.diagnostics_running = win.actor.send(SessionCommand::RunDiagnostics);
+            }
+        }
         "toggle_connect" => { win.actor.send(SessionCommand::ToggleConnect); }
         "repair" => { win.actor.send(SessionCommand::Repair); }
         "disconnect" => { win.actor.send(SessionCommand::Disconnect); }

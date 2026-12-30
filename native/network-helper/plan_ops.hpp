@@ -284,10 +284,8 @@ inline std::vector<Operation> push_operations(
 // the official client holds in its own configuration (observed evidence:
 // native/network-helper/vendor-static-routes.json). Split tunnel by design —
 // the default route stays with the system gateway; only school-internal
-// ranges ride the tunnel. A static route already covered by the session plan
-// (interface prefix or a server push) is skipped exactly as the vendor merges
-// its config with server pushes; origin marks the journal so the finance gate
-// can tell the two sources apart.
+// ranges ride the tunnel. Each route key must retain its first journal
+// record, including the origin of a DNS host route.
 inline std::vector<Operation> static_route_operations(
     const plan_validator::Plan &plan, const InterfaceLease &lease,
     const std::vector<std::string> &static_routes) {
@@ -296,6 +294,7 @@ inline std::vector<Operation> static_route_operations(
     }
     const OwnedRecord owner{lease.session_id, lease.name, lease.index, lease.handle_identity};
     std::vector<Operation> result;
+    std::set<std::string> emitted;
     for (const std::string &route : static_routes) {
         bool covered = false;
         for (const auto &entry : plan.addresses) {
@@ -310,7 +309,10 @@ inline std::vector<Operation> static_route_operations(
         for (const std::string &pushed : plan.routes) {
             if (pushed == route) covered = true;
         }
-        if (covered) continue;
+        for (const auto &candidate : plan.dns_host_routes) {
+            if (candidate.first == route) covered = true;
+        }
+        if (covered || !emitted.insert(route).second) continue;
         std::optional<std::string> gateway;
         for (const auto &entry : plan.addresses) {
             const auto parsed = ip_math::parse_address(std::get<0>(entry));

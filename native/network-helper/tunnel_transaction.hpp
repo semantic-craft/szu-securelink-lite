@@ -142,24 +142,26 @@ TransactionResult run_transaction(int fd, const Approval &approval, Hooks<Net, E
             continue;
         }
         auto received = hooks.net->receive(fd, false);
-        std::fprintf(stderr, "driver: recv bytes=%zu eof=%d valid=%d must_exit=%d\n",
-                     received.bytes.size(), received.eof ? 1 : 0,
-                     received.valid ? 1 : 0, received.must_exit ? 1 : 0);
-        if (received.must_exit) {
-            // Descriptor truncation is unrecoverable per the audited contract.
+        const bool valid = received.valid && !received.must_exit && !received.eof;
+        const auto request = valid ? network_helper::parse_frame(received.bytes) : std::nullopt;
+        const auto log_frame = [&] {
+            std::fprintf(stderr, "driver: recv bytes=%zu eof=%d valid=%d must_exit=%d\n",
+                         received.bytes.size(), received.eof ? 1 : 0,
+                         received.valid ? 1 : 0, received.must_exit ? 1 : 0);
+            if (request) {
+                std::fprintf(stderr, "driver: frame op=%d seq=%llu payload=%zu\n",
+                             static_cast<int>(request->op),
+                             static_cast<unsigned long long>(request->sequence),
+                             request->plan.size());
+            }
+        };
+        if (!valid) {
+            log_frame();
             cleanup(journal.has_value() ? &*journal : nullptr, lease, current);
             return result;
         }
-        if (received.eof) {
-            cleanup(journal.has_value() ? &*journal : nullptr, lease, current);
-            return result;
-        }
-        if (!received.valid) {
-            cleanup(journal.has_value() ? &*journal : nullptr, lease, current);
-            return result;
-        }
-        const auto request = network_helper::parse_frame(received.bytes);
         if (!request.has_value()) {
+            log_frame();
             std::fprintf(stderr, "driver: parse failed head=%02x%02x%02x%02x%02x%02x%02x%02x\n",
                          received.bytes.size() > 0 ? received.bytes[0] : 0,
                          received.bytes.size() > 1 ? received.bytes[1] : 0,
@@ -172,15 +174,12 @@ TransactionResult run_transaction(int fd, const Approval &approval, Hooks<Net, E
             cleanup(journal.has_value() ? &*journal : nullptr, lease, current);
             return result;
         }
-        std::fprintf(stderr, "driver: frame op=%d seq=%llu payload=%zu\n",
-                     static_cast<int>(request->op),
-                     static_cast<unsigned long long>(request->sequence),
-                     request->plan.size());
         if (flow == nullptr) {
             if (!approval.preapproved_binding.has_value()) {
                 // Per-connection launchd instance: the authenticated hello is
                 // the trusted bootstrap for session/challenge/plan digest.
                 if (request->op != network_helper::Op::hello) {
+                    log_frame();
                     cleanup(nullptr, lease, current);
                     return result;
                 }
@@ -193,8 +192,11 @@ TransactionResult run_transaction(int fd, const Approval &approval, Hooks<Net, E
             flow = &*flow_storage;
         }
         const auto decision = flow->receive(*request, hooks.net->now_ms());
-        std::fprintf(stderr, "driver: decision=%d phase=%s\n", static_cast<int>(decision),
-                     result.phase.c_str());
+        if (request->op != network_helper::Op::heartbeat || decision != network_helper::Decision::accepted) {
+            log_frame();
+            std::fprintf(stderr, "driver: decision=%d phase=%s\n", static_cast<int>(decision),
+                         result.phase.c_str());
+        }
         switch (decision) {
             case network_helper::Decision::rejected:
                 // Flow treats every rejection as a disconnect; nothing to do.

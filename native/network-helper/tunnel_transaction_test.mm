@@ -6,6 +6,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>
 #import <arpa/inet.h>
+#import <algorithm>
 #import <cstdio>
 #import <cstring>
 #import <string>
@@ -331,6 +332,29 @@ int main() {
         check(result.applied.back() == "route:198.51.100.0/24", "static route applied after the plan");
         check(result.removed.size() == 6, "static route rolls back before the base plan");
         check(result.issues.empty(), "static-route session reports no issues");
+    }
+
+    // Static policy must not overwrite the DNS pin or journal a route twice.
+    {
+        auto net = FakeNet{};
+        auto exec = FakeExecutor{};
+        auto approval = approval_for(plan);
+        approval.context.static_routes = {"10.30.0.53/32", "198.51.100.0/24", "198.51.100.0/24"};
+        binding = *approval.preapproved_binding;
+        net.frames.push_back(make_frame(network_helper::Op::hello, 1, binding, ""));
+        net.frames.push_back(make_frame(network_helper::Op::prepare, 2, binding, plan));
+        net.frames.push_back(make_frame(network_helper::Op::commit, 3, binding, ""));
+        net.frames.push_back(make_frame(network_helper::Op::fd_ack, 4, binding, ""));
+        net.frames.push_back(make_frame(network_helper::Op::disconnect, 5, binding, ""));
+        tunnel_transaction::Hooks<FakeNet, FakeExecutor> hooks{&net, &exec};
+        const auto result = tunnel_transaction::run_transaction(7, approval, hooks);
+        check(result.phase == "cleanup" && result.issues.empty(), "no drift after static overlap");
+        check(std::count(result.applied.begin(), result.applied.end(), "route:10.30.0.53/32") == 1,
+              "DNS host route applied once");
+        check(std::count(result.applied.begin(), result.applied.end(), "route:198.51.100.0/24") == 1,
+              "duplicate static route applied once");
+        check(result.removed.size() == 6 && result.removed.back() == "interface:utun9",
+              "cleanup releases the interface last");
     }
 
     // Static route apply failure rolls the whole audited set back.

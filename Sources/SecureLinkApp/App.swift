@@ -2,6 +2,7 @@ import SwiftUI
 import AppKit
 import CoreServices
 import Darwin
+import os
 import Security
 import SecureLinkCore
 import SecureLinkTransport
@@ -309,6 +310,10 @@ import SecureLinkTransport
             catch { self.backendSession.transportFailed() }
             guard self.generation == id else { return }
             let accepted = self.backendSession.state == .ready
+            var configurationError: Error?
+            var sessionError: Error?
+            var lastReceipt: OpenVPNDataSession.Receipt?
+            var lastEngineDiagnostic: OSAllocatedUnfairLock<String?>?
             self.setConnectionPhase(accepted ? "backend-authenticated" : "backend-authentication-stopped")
             if accepted {
                 self.detail = self.dataSessionEngine != nil
@@ -344,11 +349,13 @@ import SecureLinkTransport
                                     resolveDomains.append(domain)
                                 }
                             }
-                            var lastReceipt: OpenVPNDataSession.Receipt?
                             var hadVerifiedSession = false
                             var transientRetriesUsed = 0
-                            try await OpenVPNDataSession.waitForExecutorTeardown(settleNanoseconds: 0)
+                            try await OpenVPNDataSession.waitForInitialConnectTeardown()
                             while true {
+                                lastReceipt = nil
+                                let diagnostic = OSAllocatedUnfairLock(initialState: String?.none)
+                                lastEngineDiagnostic = diagnostic
                                 let input = try BackendHandshakePreparation.prepare(session: self.backendSession, configuration: configuration,
                                     identityDirectory: identityDirectory,
                                     nowMilliseconds: Int64(Date().timeIntervalSince1970 * 1000))
@@ -397,6 +404,9 @@ import SecureLinkTransport
                                             guard let self, self.generation == id else { return }
                                             self.activeDataSessionStop = handle
                                         }
+                                    },
+                                    onDiagnosticLine: { line in
+                                        diagnostic.withLock { $0 = line }
                                     }
                                 )
                                 lastReceipt = currentReceipt
@@ -411,10 +421,10 @@ import SecureLinkTransport
                                 case .renewAfterNanoseconds(let delay):
                                     hadVerifiedSession = true
                                     transientRetriesUsed = 0
-                                    try await OpenVPNDataSession.waitForExecutorTeardown(settleNanoseconds: delay)
+                                    try await OpenVPNDataSession.waitForExecutorTeardown(maxPolls: 24, settleNanoseconds: delay)
                                 case .retryTransientFailureAfterNanoseconds(let delay):
                                     transientRetriesUsed += 1
-                                    try await OpenVPNDataSession.waitForExecutorTeardown(settleNanoseconds: delay)
+                                    try await OpenVPNDataSession.waitForExecutorTeardown(maxPolls: 24, settleNanoseconds: delay)
                                 case .stop:
                                     break
                                 }
@@ -427,10 +437,14 @@ import SecureLinkTransport
                             self.status = .disconnected
                             self.setConnectionPhase(receipt.verified ? "backend-data-session-verified" : "backend-data-session-ended")
                         } catch {
+                            sessionError = error
                             self.activeDataSessionStop = nil
                         }
+                    } else {
+                        sessionError = OpenVPNEvaluationError.unavailable
                     }
                 } catch {
+                    configurationError = error
                     self.setConnectionPhase("backend-configuration-stopped")
                 }
             }
@@ -456,18 +470,32 @@ import SecureLinkTransport
                 self.setConnectionPhase("backend-test-ended")
             }
             self.running = false; self.backendTask = nil
-            if self.dataSessionEngine != nil {
-                let tunnelSummary = tunnelVerified ? "零信任隧道已验证；" : "零信任隧道未完成验证；"
-                self.detail = accepted
-                    ? "会话已结束：\(tunnelSummary)退出结果：\(backendUserLogout)。"
-                    : "独立预认证尚未完成：\(self.backendSession.state.rawValue)。"
-            } else {
-                self.detail = accepted ? "独立预认证通过；退出结果：\(backendUserLogout)。本次未建立隧道，校园访问仍未验收。" : "独立预认证尚未完成：\(self.backendSession.state.rawValue)。本次未建立隧道。"
+            var failure: OpenVPNDataSession.FailureDiagnostic?
+            if accepted && !tunnelVerified && !(sessionError is CancellationError) && !(configurationError is CancellationError) {
+                failure = configurationError != nil
+                    ? .configurationFailed
+                    : OpenVPNDataSession.classifyFailure(receipt: lastReceipt, error: sessionError,
+                                                         lastEngineDiagnostic: lastEngineDiagnostic?.withLock { $0 })
             }
-            self.emitWorkerLine("DISCONNECTED: \(self.detail)")
+            self.reportSessionEnd(accepted: accepted, logout: backendUserLogout, failure: failure, emit: self.emitWorkerLine)
             if self.headlessWorkerMode { Darwin.exit(0) }
         }
     }
+
+    func reportSessionEnd(accepted: Bool, logout: String, failure: OpenVPNDataSession.FailureDiagnostic?,
+                          emit: (String) -> Void) {
+        if accepted {
+            if let diag = failure {
+                emit("FAILURE: \(diag.code) \(diag.summary)")
+            }
+            detail = "会话已结束：\(failure?.summary ?? "零信任隧道已验证")；退出结果：\(logout)。"
+        } else {
+            detail = "独立预认证尚未完成：\(backendSession.state.rawValue)。"
+                + (dataSessionEngine == nil ? "本次未建立隧道。" : "")
+        }
+        emit("DISCONNECTED: \(detail)")
+    }
+
     private func finishCAS(_ id: UUID, url: URL?) {
         guard generation == id else { return }
         running = false

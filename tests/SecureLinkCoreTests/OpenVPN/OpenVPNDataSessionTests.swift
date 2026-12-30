@@ -1,4 +1,5 @@
 import Foundation
+import os
 import XCTest
 @testable import SecureLinkTransport
 
@@ -262,6 +263,96 @@ final class OpenVPNDataSessionTests: XCTestCase {
         )
         XCTAssertNil(OpenVPNDataSession.parseActiveLine("engine: active on en0"))
         XCTAssertNil(OpenVPNDataSession.parseActiveLine("other log line"))
+    }
+
+    func testEngineDiagnosticsRequireKnownPayloadsEvenAfterSafePrefixes() {
+        for line in [
+            "engine: executor connect failed: no ready marker",
+            "engine: transaction phase=rejected",
+            "engine: transaction phase=rejected-peer",
+            "engine: push update 12 routes sent=0"
+        ] {
+            XCTAssertEqual(OpenVPNDataSession.extractSafeEngineDiagnostic(line), line)
+        }
+        for line in [
+            "profile: SECRET", "engine: token=SECRET", "engine: active on utun9",
+            "engine: executor connect failed: no ready marker token=SECRET",
+            "engine: executor connect failed: connect:SECRET",
+            "engine: transaction phase=rejected\nSECRET", "engine: transaction phase=SECRET",
+            "engine: push update 1 routes sent=1 profile=SECRET", "engine: push update SECRET"
+        ] {
+            XCTAssertNil(OpenVPNDataSession.extractSafeEngineDiagnostic(line))
+        }
+    }
+
+    func testFailureClassifiesReceiptAndPrefersSpecificExecutorEvidence() throws {
+        func failure(_ reason: String, phase: String = "idle", diagnostic: String? = nil) throws
+            -> OpenVPNDataSession.FailureDiagnostic {
+            let data = try receiptFixture(reason: reason) { body in
+                body["phase"] = phase
+                body["interface"] = ""
+                body["connectCalled"] = !["profile-rejected", "credentials-rejected"].contains(reason)
+                for key in ["fdAccepted", "tunnelStarted", "connectedInDataMode", "pingRan", "disconnectSent"] {
+                    body[key] = false
+                }
+                for key in ["pingExitStatus", "pingTransmitted", "pingReceived"] { body[key] = -1 }
+                body["plan"] = NSNull()
+                body["planComplete"] = false
+            }
+            let receipt = try decoded(data, status: reason == "connection-ended" ? 1 : 2)
+            return OpenVPNDataSession.classifyFailure(receipt: receipt, error: nil, lastEngineDiagnostic: diagnostic)
+        }
+
+        let unavailable = try failure("transaction-failed", diagnostic: "engine: executor connect failed: no ready marker")
+        XCTAssertEqual(unavailable.code, "executor_unavailable")
+        XCTAssertEqual(unavailable.summary, "特权执行器无响应（可能存在残留进程），请点击「自动修复」或重装执行器")
+        XCTAssertEqual(try failure("transaction-failed", phase: "connect-failed"), unavailable)
+        for (reason, code) in [
+            ("transaction-failed", "executor_rejected"), ("capture-incomplete", "plan_capture_incomplete"),
+            ("control-policy-rejected", "policy_rejected"), ("profile-rejected", "auth_profile_rejected"),
+            ("credentials-rejected", "auth_profile_rejected"), ("deadline", "tunnel_timeout"),
+            ("connection-ended", "gateway_disconnected")
+        ] {
+            XCTAssertEqual(try failure(reason).code, code, reason)
+        }
+        let ended = try decoded(receiptFixture(reason: "data-session-ended") { $0["pingReceived"] = 0 }, status: 1)
+        XCTAssertEqual(OpenVPNDataSession.classifyFailure(
+            receipt: ended, error: nil, lastEngineDiagnostic: "engine: push update 1 routes sent=1"
+        ).code, "ping_unverified")
+    }
+
+    func testFailureClassifiesErrorsWithoutEchoingUnknownDetails() {
+        func failure(_ error: Error?, _ diagnostic: String? = nil) -> OpenVPNDataSession.FailureDiagnostic {
+            OpenVPNDataSession.classifyFailure(receipt: nil, error: error, lastEngineDiagnostic: diagnostic)
+        }
+        for phase in ["rejected-peer", "rejected"] {
+            XCTAssertEqual(failure(nil, "engine: transaction phase=\(phase)").code, "executor_rejected")
+        }
+        XCTAssertEqual(failure(OpenVPNEvaluationError.timedOut).code, "tunnel_timeout")
+        XCTAssertEqual(failure(OpenVPNEvaluationError.unavailable).code, "engine_unavailable")
+        XCTAssertEqual(failure(OpenVPNEvaluationError.invalidReceipt).code, "invalid_receipt")
+        let preparation = failure(BackendHandshakePreparationError.unsupportedProtocol)
+        XCTAssertEqual(preparation.code, "handshake_prep_failed")
+        XCTAssertEqual(preparation.summary, "隧道握手参数校验未通过（unsupportedProtocol）")
+        let unknown = failure(NSError(domain: "SECRET", code: 1), "profile=SECRET")
+        XCTAssertEqual(unknown.code, "tunnel_unverified")
+        XCTAssertEqual(unknown.summary, "零信任隧道未能完成验证")
+    }
+
+    func testInitialConnectWaitSkipsIdleEngineAndBoundsActiveEngine() async throws {
+        for running in [false, true] {
+            let probes = OSAllocatedUnfairLock(initialState: 0)
+            let waits = OSAllocatedUnfairLock(initialState: [UInt64]())
+            try await OpenVPNDataSession.waitForInitialConnectTeardown(
+                isEngineRunning: {
+                    probes.withLock { $0 += 1 }
+                    return running
+                },
+                sleep: { interval in waits.withLock { $0.append(interval) } }
+            )
+            XCTAssertEqual(probes.withLock { $0 }, running ? 4 : 1)
+            XCTAssertEqual(waits.withLock { $0 }, running ? Array(repeating: 250_000_000, count: 4) : [])
+        }
     }
 
     func testHeadlessRenewalCooldownAndSingleTransientRetry() throws {

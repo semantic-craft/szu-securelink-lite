@@ -1,6 +1,7 @@
 """Offline tests for scripts/health-check: verdict shapes and the known
 repair mapping, with the live system never touched (temp files + injected
 runners)."""
+import ctypes
 import importlib.machinery
 import importlib.util
 from contextlib import redirect_stderr, redirect_stdout
@@ -54,12 +55,79 @@ class HealthCheckTests(unittest.TestCase):
                 health.check_engine_binary()
                 self.assertEqual(run.call_args.args[0][-1], str(override))
 
+    def test_main_shares_one_status_query_including_errors(self):
+        report = {"services": {health.HELPER_LABEL: {"state": "loaded"},
+                               health.EXECUTOR_LABEL: {"state": "unloaded"}}}
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.multiple(health, HELPER_INSTALL_RECEIPT=Path(tmp), INSTALL_RECEIPTS=Path(tmp),
+                            immutable=Mock(return_value=True), sha256_file=Mock(return_value=None),
+                            check_engine_binary=Mock(return_value={"state": "healthy"}),
+                            check_cas_handler=Mock(return_value={"state": "healthy"})), \
+             patch.object(health.os.path, "isfile", return_value=True), \
+             patch.object(health.sys, "argv", ["health-check"]):
+            for error in (None, TimeoutError()):
+                with self.subTest(error=error), redirect_stdout(StringIO()) as output, \
+                     patch.object(health.helper_status, "query", return_value=report, side_effect=error) as query:
+                    self.assertEqual(health.main(), 1)
+                    query.assert_called_once_with()
+                    daemons = json.loads(output.getvalue())["components"][:2]
+                    if error:
+                        self.assertEqual([d["launchdError"] for d in daemons], ["TimeoutError"] * 2)
+                    else:
+                        self.assertEqual([d["launchd"] for d in daemons], ["loaded", "unloaded"])
+                        self.assertEqual([d["state"] for d in daemons], ["healthy", "stale"])
+
+    def test_executor_launchd_falls_back_to_launchctl_when_absent_from_status_daemon(self):
+        report = {"services": {health.HELPER_LABEL: {"state": "loaded"}}}
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.multiple(health, INSTALL_RECEIPTS=Path(tmp),
+                            immutable=Mock(return_value=True), sha256_file=Mock(return_value=None)), \
+             patch.object(health.os.path, "isfile", return_value=True), \
+             patch.object(health.subprocess, "run", return_value=Mock(returncode=0)) as run:
+            verdict = health.check_executor_daemon(status_report=report, status_error=None)
+        self.assertEqual(verdict["launchd"], "loaded")
+        self.assertEqual(verdict["state"], "healthy")
+        run.assert_called_once_with(
+            ["/bin/launchctl", "print", f"system/{health.EXECUTOR_LABEL}"],
+            capture_output=True, text=True, timeout=5)
+
+    def test_cas_handler_uses_default_bundle_identifier(self):
+        for handler, state in (("local.szu.securelink.preview", "healthy"),
+                               ("com.wangsu.securelink", "healthy"), ("org.example.other", "changed")):
+            with self.subTest(handler=handler), patch.object(ctypes, "CDLL") as load, \
+                 patch.object(health.subprocess, "run", side_effect=AssertionError("unexpected subprocess")):
+                def copy_string(_string, buffer, _size, _encoding):
+                    buffer.value = handler.encode()
+                    return True
+
+                services = load.return_value
+                services.CFStringCreateWithCString.return_value = 1
+                services.LSCopyDefaultHandlerForURLScheme.return_value = 2
+                services.CFStringGetCString.side_effect = copy_string
+                verdict = health.check_cas_handler()
+                services.LSCopyDefaultHandlerForURLScheme.assert_called_once_with(1)
+                self.assertEqual(verdict["handler"], handler)
+                self.assertEqual(verdict["state"], state)
+                if state == "changed":
+                    self.assertEqual(verdict["repair"], "./scripts/build-app '/Applications/荔连.app'")
+                else:
+                    self.assertNotIn("repair", verdict)
+
+    def test_cas_handler_lookup_error_is_unknown(self):
+        with patch.object(ctypes, "CDLL", side_effect=OSError()), \
+             patch.object(health.subprocess, "run", side_effect=AssertionError("unexpected subprocess")):
+            verdict = health.check_cas_handler()
+        self.assertEqual(verdict["state"], "unknown")
+        self.assertEqual(verdict["error"], "OSError")
+        self.assertNotIn("repair", verdict)
+
     def test_network_flag_appends_shared_diagnosis_and_keeps_default_contract(self):
         diagnostic = {"network_ok": False, "domains": [{"domain": "ehall.szu.edu.cn"}]}
         with patch.multiple(health, check_helper_daemon=Mock(return_value={"state": "healthy"}),
                             check_executor_daemon=Mock(return_value={"state": "healthy"}),
                             check_engine_binary=Mock(return_value={"state": "healthy"}),
                             check_cas_handler=Mock(return_value={"state": "healthy"})), \
+             patch.object(health.helper_status, "query", return_value={}), \
              patch.object(health, "check_network", return_value=diagnostic) as network:
             with patch.object(health.sys, "argv", ["health-check"]), redirect_stdout(StringIO()) as output:
                 self.assertEqual(health.main(), 0)

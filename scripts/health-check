@@ -18,7 +18,7 @@ Components:
                    pinned, cdhash equals the staged cdhash file (a rebuilt
                    engine invalidates the staged hash — the official
                    client's equivalent of the repair prompt).
-  cas-handler      securelink:// handler belongs to the official client.
+  cas-handler      securelink:// defaults to the preview or official client.
 """
 import argparse
 import datetime
@@ -84,21 +84,43 @@ def latest_receipt(directory: Path, label_key: str) -> dict | None:
     return None
 
 
-def check_helper_daemon() -> dict:
+def _query_status() -> tuple[dict | None, str | None]:
+    try:
+        return helper_status.query(), None
+    except (OSError, ValueError) as error:
+        return None, type(error).__name__
+
+
+def _launchd_print_state(label: str) -> dict:
+    try:
+        run = subprocess.run(["/bin/launchctl", "print", f"system/{label}"],
+                             capture_output=True, text=True, timeout=5)
+        return {"launchd": "loaded" if run.returncode == 0 else "unloaded"}
+    except (OSError, subprocess.SubprocessError) as error:
+        return {"launchdError": type(error).__name__}
+
+
+def _launchd_status(label, status_report, status_error) -> dict:
+    if status_report is None and status_error is None:
+        status_report, status_error = _query_status()
+    if status_error is not None:
+        return {"launchdError": status_error}
+    service = status_report.get("services", {}).get(label)
+    if isinstance(service, dict) and service.get("state") is not None:
+        return {"launchd": service["state"]}
+    return _launchd_print_state(label)
+
+
+def check_helper_daemon(*, status_report=None, status_error=None) -> dict:
     verdict = {"component": "helper-daemon", "state": "missing",
                "repair": "python3 scripts/install-helper"}
     if not os.path.isfile(HELPER_FILE):
         return verdict
     verdict["state"] = "present"
     verdict["immutable"] = immutable(HELPER_FILE)
-    try:
-        report = helper_status.query()
-        state = report.get("services", {}).get(HELPER_LABEL, {}).get("state")
-        verdict["launchd"] = state
-        if state == "loaded":
-            verdict["state"] = "healthy"
-    except (OSError, ValueError) as error:
-        verdict["launchdError"] = f"{type(error).__name__}"
+    verdict.update(_launchd_status(HELPER_LABEL, status_report, status_error))
+    if verdict.get("launchd") == "loaded":
+        verdict["state"] = "healthy"
     receipt = None
     for path in sorted(HELPER_INSTALL_RECEIPT.glob("install-*.json"), reverse=True):
         try:
@@ -120,7 +142,7 @@ def check_helper_daemon() -> dict:
     return verdict
 
 
-def check_executor_daemon() -> dict:
+def check_executor_daemon(*, status_report=None, status_error=None) -> dict:
     verdict = {"component": "executor-daemon", "state": "missing",
                "repair": "python3 scripts/install-executor --replace"}
     if not os.path.isfile(EXECUTOR_FILE):
@@ -134,12 +156,7 @@ def check_executor_daemon() -> dict:
         verdict["state"] = "stale"
         verdict["missingStagedFiles"] = missing_staged
         return verdict
-    try:
-        report = helper_status.query()
-        state = report.get("services", {}).get(EXECUTOR_LABEL, {}).get("state")
-        verdict["launchd"] = state
-    except (OSError, ValueError) as error:
-        verdict["launchdError"] = f"{type(error).__name__}"
+    verdict.update(_launchd_status(EXECUTOR_LABEL, status_report, status_error))
     receipt = None
     for path in sorted(INSTALL_RECEIPTS.glob("install-*.json"), reverse=True):
         try:
@@ -208,17 +225,48 @@ def check_engine_binary() -> dict:
     return verdict
 
 
-def check_cas_handler() -> dict:
-    verdict = {"component": "cas-handler"}
+def _default_cas_handler() -> str:
+    import ctypes
+
+    cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+    services = ctypes.CDLL("/System/Library/Frameworks/CoreServices.framework/CoreServices")
+    utf8 = 0x08000100  # kCFStringEncodingUTF8
+    cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+    cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+    services.LSCopyDefaultHandlerForURLScheme.argtypes = [ctypes.c_void_p]
+    services.LSCopyDefaultHandlerForURLScheme.restype = ctypes.c_void_p
+    cf.CFStringGetCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32]
+    cf.CFStringGetCString.restype = ctypes.c_bool
+    cf.CFRelease.argtypes = [ctypes.c_void_p]
+    cf.CFRelease.restype = None
+
+    scheme = cf.CFStringCreateWithCString(None, b"securelink", utf8)
+    if not scheme:
+        raise OSError("cannot create URL scheme")
     try:
-        lsreg = "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
-        dump = subprocess.run([lsreg, "-dump"], capture_output=True, text=True, timeout=20).stdout
-        state = "local.szu.securelink.preview" if "all roles:                  local.szu.securelink.preview" in dump or "claimed schemes:            securelink:" in dump else "unknown"
-        verdict["handler"] = state
-        verdict["state"] = "healthy" if state in ("local.szu.securelink.preview", "com.wangsu.securelink") else "changed"
+        handler = services.LSCopyDefaultHandlerForURLScheme(scheme)
+    finally:
+        cf.CFRelease(scheme)
+    if not handler:
+        raise LookupError("no default handler for securelink")
+    try:
+        buffer = ctypes.create_string_buffer(1024)
+        if not cf.CFStringGetCString(handler, buffer, len(buffer), utf8):
+            raise ValueError("invalid bundle identifier")
+        return buffer.value.decode("utf-8")
+    finally:
+        cf.CFRelease(handler)
+
+
+def check_cas_handler() -> dict:
+    verdict = {"component": "cas-handler", "handler": "unknown"}
+    try:
+        handler = _default_cas_handler()
+        verdict["handler"] = handler
+        verdict["state"] = "healthy" if handler in ("local.szu.securelink.preview", "com.wangsu.securelink") else "changed"
         if verdict["state"] != "healthy":
             verdict["repair"] = "./scripts/build-app '/Applications/荔连.app'"
-    except (OSError, subprocess.SubprocessError) as error:
+    except (ImportError, AttributeError, OSError, LookupError, ValueError) as error:
         verdict["state"] = "unknown"
         verdict["error"] = f"{type(error).__name__}"
     return verdict
@@ -250,7 +298,9 @@ def main() -> int:
     parser.add_argument("--network", action="store_true", help="include read-only campus network diagnostics")
     args = parser.parse_args()
     stamp = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
-    components = [check_helper_daemon(), check_executor_daemon(),
+    status_report, status_error = _query_status()
+    components = [check_helper_daemon(status_report=status_report, status_error=status_error),
+                  check_executor_daemon(status_report=status_report, status_error=status_error),
                   check_engine_binary(), check_cas_handler()]
     unhealthy = [c["component"] for c in components if c.get("state") not in ("healthy",)]
     report = {"checkedAt": stamp, "components": components,

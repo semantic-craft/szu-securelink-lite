@@ -4,7 +4,8 @@
 
 use crate::ip_math::{parse_ipv4, rejected_for_assignment};
 use crate::shortcuts::valid_url;
-pub use crate::session::{EngineActiveNotice, GenerationId, SessionEvent};
+use crate::session::parse_campus_link;
+pub use crate::session::{EngineActiveNotice, GenerationId, SessionEvent, TunnelFailure, parse_ifconfig_campus_utun};
 use crate::async_util::{self, Receiver, Sender};
 use std::env;
 use std::io::{BufRead, BufReader, Write};
@@ -13,7 +14,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
-/// Commands accepted by [`TunnelActor`] from the GPUI main window, URL handler, or watchdog.
+/// Commands accepted by [`TunnelActor`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SessionCommand {
     /// Toggles between connected/connecting and disconnected states.
@@ -24,6 +25,12 @@ pub enum SessionCommand {
     Repair,
     /// Watchdog check triggered during `Connecting` to adopt a newly configured `utun`.
     WatchdogTick { generation: GenerationId, elapsed_secs: u64 },
+    /// Periodic interface check for an already connected tunnel.
+    CheckLiveness,
+    /// Revalidate or adopt a tunnel after macOS wakes.
+    SystemDidWake,
+    /// Collect read-only network diagnostics off the actor thread.
+    RunDiagnostics,
     /// Terminates any active tunnel process and resets to disconnected.
     Disconnect,
     /// Processes an incoming `securelink://` CAS callback URL.
@@ -78,6 +85,20 @@ impl TunnelHandle {
     }
 }
 
+/// Parse only bounded worker diagnostics suitable for the host and control socket.
+#[must_use]
+pub fn parse_worker_failure_line(line: &str) -> Option<(String, String)> {
+    let rest = line.trim().strip_prefix("FAILURE: ")?;
+    let (code, message) = rest.split_once(|c: char| c.is_ascii_whitespace())?;
+    let message = message.trim();
+    if !(1..=64).contains(&code.len()) || !code.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+        || !(1..=256).contains(&message.chars().count()) || message.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some((code.into(), message.into()))
+}
+
 /// Parses an engine readiness line of the form `engine: active on utun<N> [vip=<IPv4>]`.
 #[must_use]
 pub fn parse_engine_active_line(line: &str) -> Option<EngineActiveNotice> {
@@ -96,40 +117,6 @@ pub fn parse_engine_active_line(line: &str) -> Option<EngineActiveNotice> {
         }
     }
     Some(EngineActiveNotice { interface: iface.to_string(), virtual_ipv4: vip, dns_server: "192.168.247.6".to_string() })
-}
-
-/// Parses `/sbin/ifconfig` output to detect an active SZU campus `utun` tunnel interface.
-#[must_use]
-pub fn parse_ifconfig_campus_utun(ifconfig_text: &str) -> Option<EngineActiveNotice> {
-    parse_campus_link(ifconfig_text).map(|(notice, _)| notice)
-}
-
-fn parse_campus_link(ifconfig_text: &str) -> Option<(EngineActiveNotice, Option<&str>)> {
-    let mut current_utun: Option<&str> = None;
-    for line in ifconfig_text.lines() {
-        if !line.starts_with([' ', '\t']) {
-            current_utun = line.split(':').next().filter(|name| {
-                name.strip_prefix("utun").is_some_and(|d| !d.is_empty() && d.len() <= 4 && d.bytes().all(|b| b.is_ascii_digit()))
-            });
-            continue;
-        }
-        let Some(iface) = current_utun else { continue };
-        let mut parts = line.split_whitespace();
-        if parts.next() == Some("inet")
-            && let Some(vip) = parts.next()
-            && parse_ipv4(vip).is_some_and(|ip| !rejected_for_assignment(&ip))
-        {
-            let peer = if parts.next() == Some("-->") { parts.next() } else { None };
-            if matches!(peer, Some("1.1.96.1" | "10.6.0.1"))
-                || ["1.1.", "192.168.240.", "10.6.", "10.7."].iter().any(|prefix| vip.starts_with(prefix))
-            {
-                let peer = peer.filter(|value| *value != vip && parse_ipv4(value).is_some_and(|ip| !rejected_for_assignment(&ip)));
-                let notice = EngineActiveNotice { interface: iface.to_string(), virtual_ipv4: vip.to_string(), dns_server: "192.168.247.6".to_string() };
-                return Some((notice, peer));
-            }
-        }
-    }
-    None
 }
 
 /// Validates an incoming `securelink://` CAS callback URL at the IPC boundary.
@@ -166,6 +153,22 @@ pub fn step_watchdog_tick(state: &mut ActorTunnelState, tick_gen: GenerationId, 
     None
 }
 
+/// Only the watchdog may adopt an interface while routes are being installed.
+#[must_use]
+pub fn step_liveness_check(state: &mut ActorTunnelState, current_gen: GenerationId, probed: Option<EngineActiveNotice>) -> Option<SessionEvent> {
+    match (&*state, probed) {
+        (ActorTunnelState::Connected(_), None) => {
+            *state = ActorTunnelState::Disconnected;
+            Some(SessionEvent::Disconnected { generation: current_gen, reason: "校园网隧道已离线（休眠唤醒或网络切换），请重新连接".into() })
+        }
+        (ActorTunnelState::Disconnected, Some(notice)) => {
+            *state = ActorTunnelState::Connected(notice.clone());
+            Some(SessionEvent::TunnelActive { generation: current_gen, notice })
+        }
+        _ => None,
+    }
+}
+
 /// Probes whether a live campus `utun` interface is up and reachable on macOS.
 #[must_use]
 pub fn probe_live_campus_utun() -> Option<EngineActiveNotice> {
@@ -198,6 +201,14 @@ impl TunnelActor {
         let (evt_tx, evt_rx) = async_util::unbounded::<SessionEvent>();
         let actor_cmd_tx = cmd_tx.clone();
         thread::spawn(move || {
+            // async_util::Sender cannot detect a dropped receiver. Interrupt the sleep on actor exit.
+            let (_stop_on_exit, stopped) = async_util::unbounded::<()>();
+            let ticker = actor_cmd_tx.clone();
+            thread::spawn(move || {
+                while stopped.recv_timeout(Duration::from_secs(15)) == Err(async_util::RecvTimeoutError::Timeout) {
+                    if ticker.try_send(SessionCommand::CheckLiveness).is_err() { break; }
+                }
+            });
             let mut generation = GenerationId(0);
             let mut state = ActorTunnelState::Disconnected;
             let mut active_child: Option<Child> = None;
@@ -213,6 +224,24 @@ impl TunnelActor {
                 match cmd {
                     SessionCommand::OpenBrowserUrl(url) => open_url_reaped(&url),
                     SessionCommand::CheckForUpdates => crate::updates::github::spawn_github_update_check(evt_tx.clone()),
+                    SessionCommand::RunDiagnostics => {
+                        let tx = evt_tx.clone();
+                        thread::spawn(move || {
+                            let json = crate::campus_diag::CampusNetworkDiagnostic::collect().to_json().to_string();
+                            let _ = tx.try_send(SessionEvent::DiagnosticsFinished(json));
+                        });
+                    }
+                    SessionCommand::CheckLiveness | SessionCommand::SystemDidWake => {
+                        let probed = match (&state, cmd) {
+                            (ActorTunnelState::Connected(_), SessionCommand::SystemDidWake) => probe_live_campus_utun(),
+                            (ActorTunnelState::Connected(_), SessionCommand::CheckLiveness)
+                            | (ActorTunnelState::Disconnected, SessionCommand::SystemDidWake) => probe_connecting_campus_utun(),
+                            _ => continue,
+                        };
+                        if let Some(evt) = step_liveness_check(&mut state, generation, probed) {
+                            let _ = evt_tx.try_send(evt);
+                        }
+                    }
                     SessionCommand::ToggleConnect => {
                         let child_alive = active_child.as_mut().is_some_and(|c| c.try_wait().ok().flatten().is_none());
                         if !matches!(state, ActorTunnelState::Disconnected) && (child_alive || probe_live_campus_utun().is_some()) {
@@ -233,11 +262,9 @@ impl TunnelActor {
                         run_auto_repair(&config, generation, &mut active_child, &mut active_stdin, &mut state, &evt_tx, &actor_cmd_tx);
                     }
                     SessionCommand::WatchdogTick { generation: tick_gen, .. } => {
-                        if tick_gen == generation && matches!(state, ActorTunnelState::Connecting { .. }) {
-                            let probed = probe_connecting_campus_utun();
-                            if let Some(evt) = step_watchdog_tick(&mut state, tick_gen, generation, probed) {
-                                let _ = evt_tx.try_send(evt);
-                            }
+                        if tick_gen != generation || !matches!(state, ActorTunnelState::Connecting { .. }) { continue; }
+                        if let Some(evt) = step_watchdog_tick(&mut state, tick_gen, generation, probe_connecting_campus_utun()) {
+                            let _ = evt_tx.try_send(evt);
                         }
                     }
                     SessionCommand::HandleCallbackUrl(raw) => {
@@ -342,6 +369,8 @@ fn start_connection(config: &TunnelConfig, generation: GenerationId, active_chil
                     if let Some(notice) = parse_engine_active_line(&line) {
                         let _ = tx.try_send(SessionEvent::TunnelActive { generation, notice });
                         let _ = w_tx.try_send(SessionCommand::WatchdogTick { generation, elapsed_secs: 0 });
+                    } else if let Some((code, message)) = parse_worker_failure_line(&line) {
+                        let _ = tx.try_send(SessionEvent::FailureDiagnostic { generation, code, message });
                     } else if let Some(url) = line.trim().strip_prefix("OPEN_URL: ") {
                         open_url_reaped(url);
                     } else if let Some(phase) = line.trim().strip_prefix("PHASE: ") {

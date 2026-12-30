@@ -10,6 +10,7 @@
 use crate::gpui_workbench::{
     ConnectionStatus, ShortcutLaunchOutcome, WorkbenchRoute, WorkbenchViewModel,
 };
+use crate::session::TunnelFailure;
 use crate::tray_bridge::{MenuBarBridge, TrayAction};
 use crate::tunnel_actor::{GenerationId, SessionCommand, SessionEvent, TunnelHandle};
 use super::version_state::SettingsTab;
@@ -58,8 +59,19 @@ impl WorkbenchWindow {
                     || (generation == self.generation
                         && matches!(self.vm.status, ConnectionStatus::Connecting { .. })) =>
             {
+                if generation > self.generation {
+                    self.vm.last_error = None;
+                }
                 self.generation = generation;
                 self.vm.status = ConnectionStatus::Connecting { phase };
+            }
+            SessionEvent::FailureDiagnostic { generation, code, message } if generation >= self.generation => {
+                self.generation = generation;
+                self.vm.last_error = Some(TunnelFailure { code, message });
+            }
+            SessionEvent::DiagnosticsFinished(json) => {
+                self.vm.diagnostics_running = false;
+                self.vm.diagnostics_json = Some(json);
             }
             SessionEvent::TunnelActive { generation, notice } => {
                 self.generation = self.generation.max(generation);

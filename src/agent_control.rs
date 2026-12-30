@@ -14,7 +14,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{env, thread};
 
 pub type TunnelActorHandle = TunnelHandle;
@@ -50,10 +50,10 @@ impl TunnelPhase {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TunnelSnapshot { pub phase: TunnelPhase, pub connected: bool, pub status_line: String, pub detail: Option<String>, pub interface: Option<String>, pub route_ready: bool, pub active_since_epoch_secs: Option<u64> }
+pub struct TunnelSnapshot { pub phase: TunnelPhase, pub connected: bool, pub status_line: String, pub detail: Option<String>, pub last_error_code: Option<String>, pub interface: Option<String>, pub route_ready: bool, pub active_since_epoch_secs: Option<u64> }
 
 impl Default for TunnelSnapshot {
-    fn default() -> Self { Self { phase: TunnelPhase::Disconnected, connected: false, status_line: "校园网未连接".to_string(), detail: None, interface: None, route_ready: false, active_since_epoch_secs: None } }
+    fn default() -> Self { Self { phase: TunnelPhase::Disconnected, connected: false, status_line: "校园网未连接".to_string(), detail: None, last_error_code: None, interface: None, route_ready: false, active_since_epoch_secs: None } }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,7 +66,7 @@ impl ControlResponse {
     #[must_use] pub fn to_json(&self) -> String {
         let mut response = json!({
             "ok": self.ok, "action": self.action, "phase": self.snapshot.phase.as_str(), "connected": self.snapshot.connected,
-            "status_line": self.snapshot.status_line, "detail": self.snapshot.detail, "interface": self.snapshot.interface,
+            "status_line": self.snapshot.status_line, "detail": self.snapshot.detail, "last_error_code": self.snapshot.last_error_code, "interface": self.snapshot.interface,
             "route_ready": self.snapshot.route_ready, "active_since_epoch_secs": self.snapshot.active_since_epoch_secs,
             "target_url": self.target_url, "shortcut_id": self.shortcut_id, "error_code": self.error_code, "message": self.message,
         });
@@ -97,7 +97,7 @@ impl ControlResponse {
         let snapshot = TunnelSnapshot {
             phase: TunnelPhase::from_name(v.get("phase").and_then(Value::as_str).unwrap_or("")),
             connected: b("connected"), status_line: s("status_line").unwrap_or_default(),
-            detail: s("detail"), interface: s("interface"), route_ready: b("route_ready"),
+            detail: s("detail"), last_error_code: s("last_error_code"), interface: s("interface"), route_ready: b("route_ready"),
             active_since_epoch_secs: v.get("active_since_epoch_secs").and_then(Value::as_u64),
         };
         Ok(Self { ok: b("ok"), action: s("action").unwrap_or_default(), snapshot, target_url: s("target_url"), shortcut_id: s("shortcut_id"), error_code: s("error_code"), message: s("message").unwrap_or_default() })
@@ -146,14 +146,19 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliInvocation, String> {
 pub fn apply_event_to_snapshot(snap: &mut TunnelSnapshot, event: &SessionEvent, now_secs: u64) {
     match event {
         SessionEvent::ConnectingPhase { phase, .. } if snap.phase != TunnelPhase::Connected => {
-            snap.phase = TunnelPhase::Connecting; snap.connected = false; snap.status_line = phase.clone(); snap.detail = None;
+            snap.phase = TunnelPhase::Connecting; snap.connected = false; snap.status_line = phase.clone(); snap.detail = None; snap.last_error_code = None;
+        }
+        SessionEvent::FailureDiagnostic { code, message, .. } => {
+            snap.last_error_code = Some(code.clone()); snap.detail = Some(message.clone()); snap.status_line.clone_from(message);
         }
         SessionEvent::TunnelActive { notice, .. } => {
             snap.phase = TunnelPhase::Connected; snap.connected = true; snap.status_line = "校园网已连接".to_string();
-            snap.detail = None; snap.interface = Some(notice.interface.clone()); snap.route_ready = true; snap.active_since_epoch_secs.get_or_insert(now_secs);
+            snap.last_error_code = None; snap.detail = None; snap.interface = Some(notice.interface.clone()); snap.route_ready = true; snap.active_since_epoch_secs.get_or_insert(now_secs);
         }
         SessionEvent::Disconnected { reason, .. } => {
-            if let Some(msg) = reason.strip_prefix("ATTENTION:") {
+            if snap.last_error_code.is_some() {
+                snap.phase = TunnelPhase::Disconnected;
+            } else if let Some(msg) = reason.strip_prefix("ATTENTION:") {
                 snap.phase = TunnelPhase::AttentionRequired; snap.status_line = "需要處理連接異常".to_string(); snap.detail = Some(msg.trim().to_string());
             } else {
                 snap.phase = TunnelPhase::Disconnected; snap.status_line = reason.clone(); snap.detail = None;
@@ -166,7 +171,7 @@ pub fn apply_event_to_snapshot(snap: &mut TunnelSnapshot, event: &SessionEvent, 
 
 pub fn reconcile_utun_probe(snap: &mut TunnelSnapshot, probe: Option<(String, String)>, now_secs: u64) {
     if let Some((iface, detail)) = probe {
-        snap.interface = Some(iface); snap.route_ready = true;
+        snap.last_error_code = None; snap.detail = None; snap.interface = Some(iface); snap.route_ready = true;
         if snap.phase != TunnelPhase::Connected {
             snap.phase = TunnelPhase::Connected; snap.connected = true;
             snap.status_line = format!("校园网已连接 · {detail}"); snap.active_since_epoch_secs.get_or_insert(now_secs);
@@ -178,17 +183,10 @@ fn now_epoch_secs() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or
 
 pub(crate) fn resolve_shortcut_target(raw_id: &str) -> Option<(String, String)> {
     let q = raw_id.trim();
-    match q.to_ascii_lowercase().as_str() {
+    let q = match q.to_ascii_lowercase().as_str() {
         "library" => return Some(("library".to_string(), "https://www.lib.szu.edu.cn".to_string())),
         "reimbursement" => return Some(("reimbursement".to_string(), "https://ehall.szu.edu.cn/new/index.html".to_string())),
-        _ => {}
-    }
-    let q = if q.eq_ignore_ascii_case("cnki") {
-        "szu-cnki-sso"
-    } else if q.eq_ignore_ascii_case("reimburse") {
-        "szu-reimburse-system"
-    } else {
-        q
+        "cnki" => "szu-cnki-sso", "reimburse" => "szu-reimburse-system", _ => q,
     };
     default_shortcuts().into_iter().find(|s| s.id.eq_ignore_ascii_case(q) || s.id.strip_prefix("szu-").is_some_and(|st| st.eq_ignore_ascii_case(q)) || s.name == q).map(|s| (s.id, s.url))
 }
@@ -213,16 +211,16 @@ impl ControlBroker {
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         apply_event_to_snapshot(&mut guard, event, now_epoch_secs()); self.cv.notify_all();
     }
-    fn wait_for_connected(&self, mut guard: std::sync::MutexGuard<'_, TunnelSnapshot>, action: &str, timeout_secs: u64) -> ControlResponse {
-        let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
-        while guard.phase != TunnelPhase::Connected && guard.phase != TunnelPhase::AttentionRequired {
-            let Some(rem) = deadline.checked_duration_since(Instant::now()) else { break };
-            let (next, res) = self.cv.wait_timeout(guard, rem).unwrap_or_else(|e| e.into_inner());
-            guard = next; if res.timed_out() { break; }
-        }
-        let snap = guard.clone(); let ok = snap.phase == TunnelPhase::Connected;
-        let err = (!ok).then_some(if snap.phase == TunnelPhase::AttentionRequired { "attention_required" } else { "connect_timeout" });
-        ControlResponse::new(ok, action, snap.clone(), err, snap.status_line)
+    fn wait_for_connected(&self, guard: std::sync::MutexGuard<'_, TunnelSnapshot>, action: &str, timeout_secs: u64) -> ControlResponse {
+        let (snap, _) = self.cv.wait_timeout_while(guard, Duration::from_secs(timeout_secs.max(1)),
+            |s| s.phase == TunnelPhase::Connecting).unwrap_or_else(|e| e.into_inner());
+        let err = match snap.phase {
+            TunnelPhase::Connected => None,
+            TunnelPhase::Disconnected => Some(snap.last_error_code.as_deref().unwrap_or("disconnected")),
+            TunnelPhase::AttentionRequired => Some("attention_required"),
+            TunnelPhase::Connecting => Some("connect_timeout"),
+        };
+        ControlResponse::new(err.is_none(), action, snap.clone(), err, snap.status_line.clone())
     }
     #[must_use] pub fn handle_command(&self, cmd: ControlCommand) -> ControlResponse {
         match cmd {
@@ -234,7 +232,7 @@ impl ControlBroker {
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if guard.phase == TunnelPhase::Connected { let snap = guard.clone(); return ControlResponse::new(true, "ensure", snap.clone(), None, snap.status_line); }
                 if guard.phase != TunnelPhase::Connecting {
-                    guard.phase = TunnelPhase::Connecting; guard.connected = false; guard.status_line = "正在建立校园网连接…".to_string(); guard.detail = None;
+                    *guard = TunnelSnapshot { phase: TunnelPhase::Connecting, status_line: "正在建立校园网连接…".into(), ..TunnelSnapshot::default() };
                     let _ = self.actor.send(SessionCommand::Connect { resolve_domains: WorkbenchViewModel::new().in_tunnel_resolve_domains() });
                 }
                 self.wait_for_connected(guard, "ensure", timeout_secs)
@@ -264,7 +262,7 @@ impl ControlBroker {
             }
             ControlCommand::Repair { timeout_secs } => {
                 let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                guard.phase = TunnelPhase::Connecting; guard.connected = false; guard.status_line = "正在自动修复校园网隧道…".to_string();
+                *guard = TunnelSnapshot { phase: TunnelPhase::Connecting, status_line: "正在自动修复校园网隧道…".into(), ..TunnelSnapshot::default() };
                 let _ = self.actor.send(SessionCommand::Repair); self.wait_for_connected(guard, "repair", timeout_secs)
             }
             ControlCommand::Disconnect => {

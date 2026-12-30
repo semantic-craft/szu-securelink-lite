@@ -393,13 +393,17 @@ def static_route_operations(plan: Plan, lease: InterfaceLease,
     gateway = next((entry[2] for entry in plan.addresses
                     if ipaddress.ip_address(entry[0]).version == 4), None)
     result = []
+    emitted = set()
     for route in static_routes:
         network = ipaddress.ip_network(route, strict=False)
         covered = any(ipaddress.ip_network((address, prefix), strict=False) == network
                       for address, prefix, _ in plan.addresses)
         covered = covered or any(ipaddress.ip_network(r, strict=False) == network for r in plan.routes)
-        if covered:
+        covered = covered or any(ipaddress.ip_network(dest, strict=False) == network
+                                 for dest, _ in plan.dns_host_routes)
+        if covered or network in emitted:
             continue
+        emitted.add(network)
         result.append(_route_operation(owner, str(network.network_address) + "/" + str(network.prefixlen),
                                        gateway, "vendor-static-route"))
     return tuple(result)
