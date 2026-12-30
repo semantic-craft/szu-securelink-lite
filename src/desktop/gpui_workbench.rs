@@ -6,64 +6,59 @@
 #![forbid(unsafe_code)]
 
 use crate::session::{TunnelFailure, UpdateCheckResult};
-use crate::shortcuts::{CampusShortcut, ShortcutCategory, default_shortcuts, extract_hosts, valid_url};
+use crate::shortcuts::{CampusShortcut, ShortcutCategory, default_shortcuts, extract_hosts};
 use crate::sparkle::{SparkleAppcastItem, SparkleConfig, SparkleUpdateState, is_newer_version};
-pub use super::preferences::{UiLocale, UiScheme};
-use super::preferences::{AppPreferences, ShellPresence, set_launch_at_login};
+use std::path::PathBuf;
+pub use super::preferences::{
+    DEFAULT_MENU_BAR_PIN_IDS, PersistedCustomShortcut, UiLocale, UiScheme, WorkbenchStateStore,
+    load_workbench_state_from, parse_workbench_state, save_workbench_state_to, serialize_workbench_state,
+};
+use super::preferences::{AppPreferences, MAX_CUSTOM, ShellPresence, fill_empty_pins, set_launch_at_login};
 use super::version_state::{VersionPageState, format_update_status_line};
 pub use crate::updates::github::APP_VERSION;
 
-/// Official Chinese display name for the SZU SecureLink desktop client.
 pub const APP_CHINESE_NAME: &str = "荔连";
-/// Subtle attribution text displayed on the About page and near the Check for Updates control.
 pub const ABOUT_ATTRIBUTION_TEXT: &str = "深圳大学法律人工智能实训实验室";
-/// Default 4 user-pinned campus services in the macOS menu bar popover.
-pub const DEFAULT_MENU_BAR_PIN_IDS: [&str; 4] = ["szu-reimburse-system", "szu-finance-sso", "szu-cnki-sso", "szu-ehall"];
 
 /// Template-image geometry state for the 18x18 pt macOS status bar icon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuBarIconGeometry {
-    /// Hollow shield + link outline (`1.5pt` stroke) when disconnected.
+    /// Lychee outline when disconnected.
     DisconnectedOutline,
-    /// Breathing dashed shield + dot when negotiating CAS or `utun`.
+    /// Outline with three dots when negotiating CAS or `utun`.
     ConnectingPulse,
-    /// Solid filled shield + checkmark cutout when the `utun` tunnel is active.
+    /// Filled silhouette when the `utun` tunnel is active.
     ConnectedSolid,
 }
 
 /// Outcome of clicking a campus service shortcut in the Workbench or menu bar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShortcutLaunchOutcome {
-    /// Tunnel was already active; URL was opened immediately in the default browser.
     OpenedImmediately(String),
-    /// Tunnel was disconnected; auto-connect was initiated and the shortcut queued to open upon connect.
     QueuedAfterConnect { shortcut_id: String, url: String },
 }
 
-/// High-level connection lifecycle state displayed in the Workbench header and macOS menu bar.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionStatus {
-    /// Idle before initiating CAS login.
     Disconnected,
-    /// Waiting for browser CAS callback or negotiating `utun` tunnel.
     Connecting { phase: String },
-    /// Active Zero-Trust `utun` session with virtual IPv4 and in-tunnel DNS.
     Connected { interface: String, virtual_ipv4: String, dns_server: String },
 }
 
 /// Active in-window page route inside [`WorkbenchViewModel`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WorkbenchRoute {
-    /// Primary campus network & service directory workbench.
     #[default]
     Workbench,
-    /// Low-frequency preferences page (Dock/Menu Bar presence, Launch at Login, Updates, About).
     Settings,
+    Diagnostics,
 }
 
 /// Reactive state container for the Workbench and macOS status-bar tray menu.
 #[derive(Debug, Clone)]
 pub struct WorkbenchViewModel {
+    /// Local persistence target. None keeps workbench changes in memory.
+    pub state_path: Option<PathBuf>,
     pub org: String,
     pub status: ConnectionStatus,
     pub last_error: Option<TunnelFailure>,
@@ -87,9 +82,7 @@ pub struct WorkbenchViewModel {
 }
 
 impl Default for WorkbenchViewModel {
-    fn default() -> Self {
-        Self::new()
-    }
+    fn default() -> Self { Self::new() }
 }
 
 impl WorkbenchViewModel {
@@ -97,9 +90,21 @@ impl WorkbenchViewModel {
     #[must_use]
     pub fn new() -> Self {
         #[cfg(not(test))]
-        let prefs = AppPreferences::load_persisted();
+        let (prefs, path) = (AppPreferences::load_persisted(), super::preferences::support_path("workbench-state.json"));
         #[cfg(test)]
-        let prefs = AppPreferences::default();
+        let (prefs, path) = (AppPreferences::default(), None);
+        Self::from_preferences(prefs, path)
+    }
+
+    /// Use default appearance and an explicit workbench file, or None for in-memory state.
+    pub fn with_state_path(path: Option<PathBuf>) -> Self {
+        Self::from_preferences(AppPreferences::default(), path)
+    }
+
+    fn from_preferences(prefs: AppPreferences, state_path: Option<PathBuf>) -> Self {
+        let state = state_path.as_deref().map(load_workbench_state_from).unwrap_or_default();
+        let mut shortcuts = default_shortcuts();
+        shortcuts.extend(state.custom_shortcuts.into_iter().map(PersistedCustomShortcut::into_shortcut));
         let sparkle_config = SparkleConfig { automatic_checks: prefs.auto_check_updates, ..SparkleConfig::default() };
         let mut vm = Self {
             org: "szu".to_string(),
@@ -107,19 +112,21 @@ impl WorkbenchViewModel {
             last_error: None,
             diagnostics_json: None,
             diagnostics_running: false,
-            shortcuts: default_shortcuts(),
+            shortcuts,
+            state_path,
             search_query: String::new(),
             route: WorkbenchRoute::Workbench,
             update_status: format!("当前已是最新版本（v{APP_VERSION}）"),
             locale: prefs.locale,
             scheme: prefs.scheme,
-            menu_bar_pins: DEFAULT_MENU_BAR_PIN_IDS.map(str::to_string),
+            menu_bar_pins: state.menu_bar_pins.try_into().expect("four normalized slots"),
             pending_open_shortcut_id: None,
             last_opened_url: None,
             sparkle_config,
             sparkle_state: SparkleUpdateState::UpToDate { version: APP_VERSION.to_string() },
             version_page: VersionPageState::default(),
-            collapsed_categories: vec![ShortcutCategory::AcademicDatabases, ShortcutCategory::Custom],
+            collapsed_categories: state.collapsed_categories.iter().filter_map(|key|
+                ShortcutCategory::ALL.into_iter().find(|c| c.state_key() == key)).collect(),
             shell_presence: prefs.shell_presence,
             launch_at_login: prefs.launch_at_login,
         };
@@ -127,35 +134,41 @@ impl WorkbenchViewModel {
         vm
     }
 
-    /// Returns whether `category` is currently folded in the right-hand accordion pane.
     #[must_use]
     pub fn is_category_collapsed(&self, category: ShortcutCategory) -> bool {
         self.collapsed_categories.contains(&category)
     }
 
-    /// Toggles the folded state of `category` in the right-hand accordion pane.
     pub fn toggle_category(&mut self, category: ShortcutCategory) {
         if let Some(pos) = self.collapsed_categories.iter().position(|c| *c == category) {
             self.collapsed_categories.remove(pos);
         } else {
             self.collapsed_categories.push(category);
         }
+        self.save_state();
     }
 
-    /// Returns favorite shortcuts belonging to `category` matching `search_query`.
+    fn save_state(&self) {
+        #[cfg(not(test))]
+        if let Some(path) = &self.state_path {
+            let state = WorkbenchStateStore::capture(&self.menu_bar_pins, &self.collapsed_categories, &self.shortcuts);
+            if let Err(err) = save_workbench_state_to(path, &state) {
+                eprintln!("Cannot save workbench state: {err}");
+            }
+        }
+    }
+
     #[must_use]
     pub fn shortcuts_in_category(&self, category: ShortcutCategory) -> Vec<&CampusShortcut> {
         self.favorite_shortcuts().into_iter().filter(|s| s.category == category).collect()
     }
 
-    /// Switches the UI locale between Simplified Chinese and English and refreshes status copy.
     pub fn set_locale(&mut self, locale: UiLocale) {
         self.locale = locale;
         self.sync_update_status_text();
         self.save_preferences();
     }
 
-    /// Switches the active UI scheme (`CrimsonSplit`, `BambooColumn`, or `IndigoTrayFirst`).
     pub fn set_scheme(&mut self, scheme: UiScheme) {
         self.scheme = scheme;
         self.save_preferences();
@@ -170,13 +183,11 @@ impl WorkbenchViewModel {
         if ok { self.launch_at_login = enabled; self.save_preferences(); }
     }
 
-    /// Updates automatic update checking and persists preferences.
     pub fn set_auto_check_updates(&mut self, enabled: bool) {
         self.sparkle_config.automatic_checks = enabled;
         self.save_preferences();
     }
 
-    /// Persists the current [`AppPreferences`] to disk.
     pub fn save_preferences(&self) {
         let prefs = AppPreferences { shell_presence: self.shell_presence, launch_at_login: self.launch_at_login, auto_check_updates: self.sparkle_config.automatic_checks, locale: self.locale, scheme: self.scheme };
         #[cfg(not(test))]
@@ -185,7 +196,6 @@ impl WorkbenchViewModel {
         let _ = prefs.to_lines();
     }
 
-    /// Runs a version update check and opens or updates the Settings state.
     pub fn check_for_updates(&mut self) {
         self.version_page.last_error_zh = None;
         self.version_page.last_error_en = None;
@@ -285,7 +295,6 @@ impl WorkbenchViewModel {
         }
     }
 
-    /// Returns the 4 user-pinned shortcuts for the macOS menu bar quick-access list.
     #[must_use]
     pub fn menu_bar_shortcuts(&self) -> Vec<&CampusShortcut> {
         self.menu_bar_pins.iter().filter_map(|pin_id| self.shortcuts.iter().find(|s| &s.id == pin_id)).collect()
@@ -293,14 +302,16 @@ impl WorkbenchViewModel {
 
     /// Replaces slot `0..4` in the macOS menu bar quick-access pins with an existing shortcut `id`.
     pub fn pin_to_menu_bar(&mut self, slot: usize, id: &str) -> bool {
-        if slot >= 4 || !self.shortcuts.iter().any(|s| s.id == id) {
-            return false;
+        if slot >= 4 || !self.shortcuts.iter().any(|s| s.id == id) { return false; }
+        if let Some(other) = self.menu_bar_pins.iter().position(|pin| pin == id) {
+            self.menu_bar_pins.swap(slot, other);
+        } else {
+            self.menu_bar_pins[slot] = id.into();
         }
-        self.menu_bar_pins[slot] = id.to_string();
+        self.save_state();
         true
     }
 
-    /// Returns whether `id` is currently in the 4-slot macOS menu bar quick-access list.
     #[must_use]
     pub fn is_pinned_to_menu_bar(&self, id: &str) -> bool {
         self.menu_bar_pins.iter().any(|p| p == id)
@@ -308,17 +319,15 @@ impl WorkbenchViewModel {
 
     /// Pins `id` into the 4-slot menu bar quick-access list (rotating into the last slot if not present).
     pub fn toggle_menu_bar_pin(&mut self, id: &str) -> bool {
-        if !self.shortcuts.iter().any(|s| s.id == id) {
-            return false;
-        }
+        if !self.shortcuts.iter().any(|s| s.id == id) { return false; }
         if !self.is_pinned_to_menu_bar(id) {
             self.menu_bar_pins.rotate_left(1);
-            self.menu_bar_pins[3] = id.to_string();
+            self.menu_bar_pins[3] = id.into();
         }
+        self.save_state();
         true
     }
 
-    /// Returns the macOS menu bar template icon geometry matching the current connection state.
     #[must_use]
     pub const fn menu_bar_icon_geometry(&self) -> MenuBarIconGeometry {
         match self.status {
@@ -328,7 +337,6 @@ impl WorkbenchViewModel {
         }
     }
 
-    /// Toggles the favorite star on shortcut `id`.
     pub fn toggle_favorite(&mut self, id: &str) -> bool {
         if let Some(item) = self.shortcuts.iter_mut().find(|s| s.id == id) {
             item.is_favorite = !item.is_favorite;
@@ -337,32 +345,45 @@ impl WorkbenchViewModel {
         false
     }
 
-    /// Adds a validated custom campus shortcut.
+    pub fn custom_shortcut_count(&self) -> usize {
+        self.shortcuts.iter().filter(|s| !s.is_built_in).count()
+    }
+
+    /// Expand the category and save both changes together.
     pub fn add_custom_shortcut(&mut self, name: &str, subtitle: &str, url: &str) -> bool {
-        let (clean_name, clean_url) = (name.trim(), url.trim());
-        if clean_name.is_empty() || clean_name.len() > 64 || !valid_url(clean_url) || self.shortcuts.len() >= 32 {
-            return false;
+        if self.custom_shortcut_count() >= MAX_CUSTOM { return false; }
+        let id = (self.shortcuts.len() + 1..).map(|n| format!("custom-{n}"))
+            .find(|id| !self.shortcuts.iter().any(|s| s.id == *id)).expect("bounded shortcut count");
+        let subtitle = if subtitle.trim().is_empty() { "自定义常用校内入口" } else { subtitle.trim() };
+        let Some(item) = PersistedCustomShortcut::new(&id, name, subtitle, url.trim()) else { return false };
+        self.shortcuts.push(item.into_shortcut());
+        self.collapsed_categories.retain(|c| *c != ShortcutCategory::Custom);
+        if !self.search_query.is_empty() && !self.favorite_shortcuts().iter().any(|s| s.id == id) {
+            self.search_query.clear();
         }
-        self.shortcuts.push(CampusShortcut {
-            id: format!("custom-{}", self.shortcuts.len() + 1),
-            name: clean_name.to_string(),
-            subtitle: if subtitle.trim().is_empty() { "自定义常用校内入口".to_string() } else { subtitle.trim().to_string() },
-            url: clean_url.to_string(),
-            category: ShortcutCategory::Custom,
-            is_favorite: true,
-            is_built_in: false,
-        });
+        self.save_state();
         true
     }
 
-    /// Returns favorite shortcuts matching the active `search_query`.
+    /// Cancel any queued launch before the removed ID can be reused.
+    pub fn remove_custom_shortcut(&mut self, id: &str) -> bool {
+        let Some(idx) = self.shortcuts.iter().position(|s| !s.is_built_in && s.id == id) else { return false };
+        self.shortcuts.remove(idx);
+        if self.pending_open_shortcut_id.as_deref() == Some(id) { self.pending_open_shortcut_id = None; }
+        if let Some(slot) = self.menu_bar_pins.iter_mut().find(|pin| *pin == id) {
+            slot.clear();
+            fill_empty_pins(&mut self.menu_bar_pins);
+        }
+        self.save_state();
+        true
+    }
+
     #[must_use]
     pub fn favorite_shortcuts(&self) -> Vec<&CampusShortcut> {
         let q = self.search_query.trim().to_ascii_lowercase();
         self.shortcuts.iter().filter(|s| s.is_favorite && (q.is_empty() || s.name.to_ascii_lowercase().contains(&q) || s.subtitle.to_ascii_lowercase().contains(&q))).collect()
     }
 
-    /// Returns all unique domains that should be pre-resolved via the in-tunnel DNS (`192.168.247.6`).
     #[must_use]
     pub fn in_tunnel_resolve_domains(&self) -> Vec<String> {
         let mut domains: Vec<String> = [

@@ -75,7 +75,7 @@ pub(crate) fn parse_campus_link(ifconfig_text: &str) -> Option<(EngineActiveNoti
 /// User actions emitted by the top-right macOS Menu Bar dropdown.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayAction {
-    ShowWindow, OpenSettings, CheckUpdates, ToggleConnect, Repair, OpenPin(String), ToggleDock, ToggleMenuBar, Quit,
+    ShowWindow, OpenSettings, OpenDiagnostics, CheckUpdates, ToggleConnect, Repair, OpenPin(String), ToggleDock, ToggleMenuBar, Quit,
 }
 
 impl TrayAction {
@@ -86,6 +86,7 @@ impl TrayAction {
         match rest {
             "SHOW_WINDOW" => Some(Self::ShowWindow),
             "OPEN_SETTINGS" => Some(Self::OpenSettings),
+            "OPEN_DIAGNOSTICS" => Some(Self::OpenDiagnostics),
             "CHECK_UPDATES" => Some(Self::CheckUpdates),
             "TOGGLE_CONNECT" => Some(Self::ToggleConnect),
             "REPAIR" => Some(Self::Repair),

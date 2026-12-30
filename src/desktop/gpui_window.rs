@@ -1,7 +1,6 @@
 //! Main-thread AppKit lifecycle and native callback registration.
 
 pub use super::window::{GUIDE_URL, WorkbenchWindow};
-use super::gpui_workbench::WorkbenchViewModel;
 use super::host_api::{build_native_snapshot, dispatch_window_request, ok_envelope};
 use super::tray_bridge::{MenuBarBridge, TrayAction};
 use crate::async_util::{self, Receiver};
@@ -33,10 +32,8 @@ pub fn run_desktop_app(actor: TunnelHandle, events: Receiver<SessionEvent>) {
 
     let callbacks = NativeHostCallbacks {
         init_on_main_thread: Box::new(move || {
-            let vm = WorkbenchViewModel::new();
-            let bridge = MenuBarBridge::spawn(init_tx.clone(), &vm);
-            let mut win = WorkbenchWindow::with_bridge(init_actor.clone(), bridge);
-            win.vm = vm;
+            let mut win = WorkbenchWindow::new(init_actor.clone());
+            win.tray_bridge = MenuBarBridge::spawn(init_tx.clone(), &win.vm);
             let auto_check = win.vm.sparkle_config.automatic_checks
                 && std::env::var_os("SZU_SECURELINK_DISABLE_AUTO_UPDATE_CHECK").is_none();
             if auto_check {
@@ -71,7 +68,7 @@ pub fn run_desktop_app(actor: TunnelHandle, events: Receiver<SessionEvent>) {
                         break;
                     }
                     SessionEvent::TrayAction(
-                        TrayAction::ShowWindow | TrayAction::OpenSettings | TrayAction::CheckUpdates,
+                        TrayAction::ShowWindow | TrayAction::OpenSettings | TrayAction::OpenDiagnostics | TrayAction::CheckUpdates,
                     ) => {
                         show_window = true;
                     }

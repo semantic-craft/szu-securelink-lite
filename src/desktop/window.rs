@@ -36,16 +36,20 @@ impl WorkbenchWindow {
     /// Creates a new [`WorkbenchWindow`] bound to `actor`.
     #[must_use]
     pub fn new(actor: TunnelHandle) -> Self {
-        Self::with_bridge(actor, MenuBarBridge::default())
+        Self::with_view_model(actor, WorkbenchViewModel::new())
     }
 
     /// Creates a new [`WorkbenchWindow`] bound to `actor` and `tray_bridge`.
     #[must_use]
     pub fn with_bridge(actor: TunnelHandle, tray_bridge: MenuBarBridge) -> Self {
+        Self { tray_bridge, ..Self::new(actor) }
+    }
+
+    pub fn with_view_model(actor: TunnelHandle, vm: WorkbenchViewModel) -> Self {
         Self {
-            vm: WorkbenchViewModel::new(),
+            vm,
             actor,
-            tray_bridge,
+            tray_bridge: MenuBarBridge::default(),
             generation: GenerationId(0),
             show_network_details: false,
         }
@@ -98,6 +102,10 @@ impl WorkbenchWindow {
                 TrayAction::OpenSettings => {
                     self.vm.route = WorkbenchRoute::Settings;
                 }
+                TrayAction::OpenDiagnostics => {
+                    self.vm.route = WorkbenchRoute::Diagnostics;
+                    self.trigger_diagnostics();
+                }
                 TrayAction::CheckUpdates => {
                     self.vm.route = WorkbenchRoute::Settings;
                     self.vm.version_page.tab = SettingsTab::Version;
@@ -119,6 +127,12 @@ impl WorkbenchWindow {
             _ => {}
         }
         self.tray_bridge.sync_from_vm(&self.vm);
+    }
+
+    pub(super) fn trigger_diagnostics(&mut self) {
+        if !self.vm.diagnostics_running {
+            self.vm.diagnostics_running = self.actor.send(SessionCommand::RunDiagnostics);
+        }
     }
 
     /// Starts an asynchronous GitHub Releases update check if none is currently running.

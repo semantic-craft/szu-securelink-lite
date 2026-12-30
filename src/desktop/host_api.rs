@@ -116,7 +116,11 @@ fn build_settings_rows(win: &WorkbenchWindow, en: bool) -> Value {
 pub fn build_native_snapshot(win: &WorkbenchWindow) -> Value {
     let vm = &win.vm;
     let en = vm.locale == UiLocale::EnUs;
-    let route_str = if vm.route == WorkbenchRoute::Settings { "settings" } else { "workbench" };
+    let route_str = match vm.route {
+        WorkbenchRoute::Workbench => "workbench",
+        WorkbenchRoute::Settings => "settings",
+        WorkbenchRoute::Diagnostics => "diagnostics",
+    };
     let locale_str = if en { "en-US" } else { "zh-CN" };
     let (scheme_str, accent_hex) = match vm.scheme {
         UiScheme::CrimsonSplit => ("crimson", 0x8c2232u32),
@@ -168,6 +172,7 @@ pub fn build_native_snapshot(win: &WorkbenchWindow) -> Value {
         "app_chinese_name": APP_CHINESE_NAME, "attribution": ABOUT_ATTRIBUTION_TEXT,
         "guide_url": GUIDE_URL, "show_network_details": win.show_network_details,
         "search_query": vm.search_query,
+        "custom_shortcut_count": vm.custom_shortcut_count(),
         "pins_info_tip": if en {
             "Pin up to 4 frequent campus portals to the top-right macOS menu bar for 1-click access."
         } else {
@@ -198,11 +203,7 @@ pub fn dispatch_window_request(win: &mut WorkbenchWindow, request_bytes: &[u8]) 
     match op {
         "snapshot" => {}
         "system_did_wake" => { win.actor.send(SessionCommand::SystemDidWake); }
-        "run_diagnostics" => {
-            if !win.vm.diagnostics_running {
-                win.vm.diagnostics_running = win.actor.send(SessionCommand::RunDiagnostics);
-            }
-        }
+        "run_diagnostics" => win.trigger_diagnostics(),
         "toggle_connect" => { win.actor.send(SessionCommand::ToggleConnect); }
         "repair" => { win.actor.send(SessionCommand::Repair); }
         "disconnect" => { win.actor.send(SessionCommand::Disconnect); }
@@ -213,6 +214,9 @@ pub fn dispatch_window_request(win: &mut WorkbenchWindow, request_bytes: &[u8]) 
             if r == "version" {
                 win.vm.route = WorkbenchRoute::Settings;
                 win.vm.version_page.tab = SettingsTab::Version;
+            } else if r == "diagnostics" {
+                win.vm.route = WorkbenchRoute::Diagnostics;
+                if win.vm.diagnostics_json.is_none() { win.trigger_diagnostics(); }
             } else if r == "settings" {
                 win.vm.route = WorkbenchRoute::Settings;
             } else {
@@ -244,6 +248,12 @@ pub fn dispatch_window_request(win: &mut WorkbenchWindow, request_bytes: &[u8]) 
             if !win.vm.add_custom_shortcut(str_arg("name").unwrap_or_default(), str_arg("subtitle").unwrap_or_default(), str_arg("url").unwrap_or_default()) {
                 return err_envelope("invalid custom shortcut name or URL");
             }
+            win.tray_bridge.sync_from_vm(&win.vm);
+        }
+        "remove_custom_shortcut" => {
+            let Some(id) = str_arg("id") else { return err_envelope("missing 'id'"); };
+            if !win.vm.remove_custom_shortcut(id) { return err_envelope("unknown or built-in shortcut"); }
+            win.tray_bridge.sync_from_vm(&win.vm);
         }
         "set_shell_presence" => {
             let Some(token) = str_arg("mode") else { return err_envelope("missing 'mode'"); };
